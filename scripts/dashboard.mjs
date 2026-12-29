@@ -3,12 +3,68 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const DEFAULT_PORT = 47921;
 const LOCAL = '127.0.0.1';
 const ROLLOUT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+const CACHE_LIMIT = 64;
 const rolloutPathCache = new Map();
+const missingRollouts = new Map();
+const rolloutUsageCache = new Map();
+
+function remember(cache, key, value, pinned) {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > CACHE_LIMIT) {
+    for (const oldest of cache.keys()) {
+      if (pinned?.(oldest)) continue;
+      cache.delete(oldest);
+      break;
+    }
+  }
+  return value;
+}
+
+function lookup(cache, key) {
+  if (cache.has(key)) return remember(cache, key, cache.get(key));
+}
+
+const defaultProjectsFile = () => path.join(os.homedir(), '.gemini', 'config', 'codex-swarm-projects.json');
+const projectKey = root => process.platform === 'win32' ? root.toLowerCase() : root;
+
+function projectPath(value) {
+  return typeof value === 'string' && value.trim() && !value.includes('\0') ? path.resolve(value) : null;
+}
+
+export function loadKnownProjects({ projectsFile = defaultProjectsFile() } = {}) {
+  try {
+    const values = JSON.parse(fs.readFileSync(projectsFile, 'utf8'));
+    if (!Array.isArray(values)) return [];
+    const roots = new Map();
+    for (const value of values) {
+      const root = projectPath(value);
+      if (root) remember(roots, projectKey(root), root);
+    }
+    return [...roots.values()];
+  } catch { return []; }
+}
+
+function saveKnownProjects(projectsFile, projects) {
+  const tmp = `${projectsFile}.${randomUUID()}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(projectsFile), { recursive: true });
+    // Another dashboard may have registered a project since this one started.
+    const roots = new Map(loadKnownProjects({ projectsFile }).map(root => [projectKey(root), root]));
+    for (const [key, { root }] of projects) remember(roots, key, root);
+    fs.writeFileSync(tmp, JSON.stringify([...roots.values()], null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    fs.renameSync(tmp, projectsFile);
+  } catch {
+    // A read-only or busy config directory must not break the dashboard.
+    try { fs.unlinkSync(tmp); } catch { /* no temporary file to clean up */ }
+  }
+}
 
 export function projectDashboardUrl(baseUrl, root) {
   const base = String(baseUrl || localUrl(DEFAULT_PORT)).replace(/\/+$/, '');
@@ -20,7 +76,7 @@ function readTailBuffer(file, limit) {
   let fd;
   try {
     fd = fs.openSync(file, 'r');
-    const size = fs.fstatSync(fd).size;
+    const { size, mtimeMs } = fs.fstatSync(fd);
     const length = Math.min(limit, size), start = size - length;
     const buf = Buffer.allocUnsafe(length);
     let n = 0;
@@ -29,7 +85,7 @@ function readTailBuffer(file, limit) {
       if (!read) break;
       n += read;
     }
-    return { bytes: buf.subarray(0, n), start };
+    return { bytes: buf.subarray(0, n), start, size, mtimeMs };
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
@@ -37,9 +93,21 @@ function readTailBuffer(file, limit) {
 
 function findRolloutFile(sessionsDir, threadId) {
   const key = `${sessionsDir}\0${threadId}`;
-  const cached = rolloutPathCache.get(key);
-  if (cached && fs.statSync(cached, { throwIfNoEntry: false })?.isFile()) return cached;
-  rolloutPathCache.delete(key);
+  const cached = lookup(rolloutPathCache, key);
+  if (cached) {
+    const stat = fs.statSync(cached, { throwIfNoEntry: false });
+    if (stat?.isFile()) return { file: cached, stat };
+    rolloutPathCache.delete(key);
+    rolloutUsageCache.delete(cached);
+  }
+  const now = Date.now();
+  if (lookup(missingRollouts, key) > now) return null;
+  missingRollouts.delete(key);
+
+  function found(file) {
+    remember(rolloutPathCache, key, file);
+    return { file };
+  }
 
   const matchInDir = (dir) => {
     let entries;
@@ -54,7 +122,6 @@ function findRolloutFile(sessionsDir, threadId) {
   };
 
   // Fast path: check today and yesterday YYYY/MM/DD (both local & UTC) first.
-  const now = Date.now();
   const dateDirs = new Set();
   for (const offset of [0, -86400000, 86400000]) {
     const d = new Date(now + offset);
@@ -64,7 +131,7 @@ function findRolloutFile(sessionsDir, threadId) {
   }
   for (const dir of dateDirs) {
     const hit = matchInDir(dir);
-    if (hit) { rolloutPathCache.set(key, hit); return hit; }
+    if (hit) return found(hit);
   }
 
   // Fallback: bounded walk (no symlinks/junctions) for older resumed threads.
@@ -80,12 +147,12 @@ function findRolloutFile(sessionsDir, threadId) {
     for (const entry of entries) {
       const full = path.join(cur, entry.name);
       if (entry.isFile() && entry.name.endsWith('.jsonl') && entry.name.includes(threadId)) {
-        rolloutPathCache.set(key, full);
-        return full;
+        return found(full);
       }
       if (entry.isDirectory()) pending.push([full, depth + 1]);
     }
   }
+  remember(missingRollouts, key, Date.now() + 5000);
   return null;
 }
 
@@ -94,31 +161,40 @@ export function readLiveRolloutUsage(threadId, opts = {}) {
   const sessionsDir = path.resolve(opts.codexSessionsDir ?? path.join(os.homedir(), '.codex', 'sessions'));
   const limit = Math.floor(opts.maxTailBytes ?? 128 * 1024);
   if (!Number.isSafeInteger(limit) || limit <= 0) return null;
-  const file = findRolloutFile(sessionsDir, threadId);
-  if (!file) return null;
   try {
-    const { bytes, start } = readTailBuffer(file, limit);
-    const first = start ? bytes.indexOf(10) + 1 : 0;
-    if (start && !first) return null;
-    const lines = bytes.toString('utf8', first).split('\n');
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      if (!line || !line.includes('token_count')) continue;
-      try {
-        const ev = JSON.parse(line);
-        const u = ev?.payload?.type === 'token_count' ? ev?.payload?.info?.total_token_usage : null;
-        if (!u || typeof u !== 'object') continue;
-        return {
-          input_tokens: Number(u.input_tokens || 0),
-          cached_input_tokens: Number(u.cached_input_tokens || 0),
-          output_tokens: Number(u.output_tokens || 0),
-          reasoning_output_tokens: Number(u.reasoning_output_tokens || 0),
-          timestamp: typeof ev.timestamp === 'string' ? ev.timestamp : null
-        };
-      } catch { /* partial line */ }
+    const hit = findRolloutFile(sessionsDir, threadId);
+    if (!hit) return null;
+    const { file, stat } = hit;
+    const cached = lookup(rolloutUsageCache, file);
+    if (cached && stat && cached.limit === limit && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.usage && { ...cached.usage };
     }
-  } catch (err) {
-    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
+    const { bytes, start, size, mtimeMs } = readTailBuffer(file, limit);
+    const usage = parseRolloutUsage(bytes, start);
+    remember(rolloutUsageCache, file, { size, mtimeMs, limit, usage });
+    return usage && { ...usage };
+  } catch { return null; }
+}
+
+function parseRolloutUsage(bytes, start) {
+  const first = start ? bytes.indexOf(10) + 1 : 0;
+  if (start && !first) return null;
+  const lines = bytes.toString('utf8', first).split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line || !line.includes('token_count')) continue;
+    try {
+      const ev = JSON.parse(line);
+      const u = ev?.payload?.type === 'token_count' ? ev?.payload?.info?.total_token_usage : null;
+      if (!u || typeof u !== 'object') continue;
+      return {
+        input_tokens: Number(u.input_tokens || 0),
+        cached_input_tokens: Number(u.cached_input_tokens || 0),
+        output_tokens: Number(u.output_tokens || 0),
+        reasoning_output_tokens: Number(u.reasoning_output_tokens || 0),
+        timestamp: typeof ev.timestamp === 'string' ? ev.timestamp : null
+      };
+    } catch { /* partial line */ }
   }
   return null;
 }
@@ -243,26 +319,45 @@ export function createDashboardServer(opts) {
   const swarmDirName = opts.swarmDirName ?? '.codex-swarm';
   const mode = opts.allowIdleExit === false ? 'in-process' : 'standalone';
   let activeRoot = initialRoot, lastHit = Date.now(), closing;
-  const projects = new Map([[initialRoot, Date.now()]]);
-  const storageCache = new Map(); // Per-root cache so switching tabs never invalidates others.
-  function rememberProject(value) {
-    if (typeof value !== 'string' || !value.trim() || value.includes('\0')) return null;
-    const resolved = path.resolve(value);
-    projects.set(resolved, Date.now());
-    return resolved;
+  const projectsFile = opts.persistProjects === false ? null : opts.projectsFile ?? defaultProjectsFile();
+  const projects = new Map();
+  if (projectsFile) {
+    for (const root of loadKnownProjects({ projectsFile })) {
+      projects.set(projectKey(root), { root, seenAt: 0 });
+    }
   }
+  const defer = opts.defer ?? setImmediate;
+  const storageCache = new Map();
+  const pinned = root => root === initialRoot || root === activeRoot;
+  let projectsChanged = false;
+  function flushProjects() {
+    if (projectsChanged && projectsFile) saveKnownProjects(projectsFile, projects);
+    projectsChanged = false;
+  }
+  function rememberProject(value, batch = false) {
+    const resolved = projectPath(value);
+    if (!resolved) return null;
+    const key = projectKey(resolved);
+    const known = projects.get(key);
+    const root = resolved === initialRoot ? initialRoot : known?.root ?? resolved;
+    remember(projects, key, { root, seenAt: Date.now() }, k => pinned(projects.get(k).root));
+    if (!known) projectsChanged = true;
+    if (!batch) flushProjects();
+    return root;
+  }
+  rememberProject(initialRoot);
   function discoverSlotProjects() {
     const slots = opts.getGlobalSlotStatus?.() ?? null;
     if (slots?.holders) {
       for (const h of slots.holders) {
-        if (h?.repo_root) rememberProject(h.repo_root);
+        if (h?.repo_root) rememberProject(h.repo_root, true);
       }
+      flushProjects();
     }
     return slots;
   }
-  function stateForRoot(root) {
-    const rawState = (root === initialRoot ? opts.getLiveState?.() : null) ?? opts.loadState(root);
-    return enrichLiveTasks(rawState, opts);
+  function rawStateForRoot(root) {
+    return (root === initialRoot ? opts.getLiveState?.() : null) ?? opts.loadState(root);
   }
   function resolveQueryRoot(u) {
     const raw = u.searchParams.get('root');
@@ -270,24 +365,50 @@ export function createDashboardServer(opts) {
     if (!raw.trim() || raw.includes('\0')) throw new Error('无效的项目路径');
     const candidate = path.resolve(raw);
     discoverSlotProjects();
-    if (projects.has(candidate) || candidate === initialRoot || candidate === activeRoot) {
-      projects.set(candidate, Date.now());
-      return candidate;
+    if (projects.has(projectKey(candidate)) || candidate === initialRoot || candidate === activeRoot) {
+      return rememberProject(candidate);
     }
     const swarmMarker = path.join(candidate, swarmDirName);
     if (fs.statSync(swarmMarker, { throwIfNoEntry: false })?.isDirectory()) {
-      projects.set(candidate, Date.now());
-      return candidate;
+      return rememberProject(candidate);
     }
     throw new Error('未注册的项目路径');
   }
+  async function refreshStorage(root, state, entry) {
+    try {
+      const report = (await opts.getStorageReport(root, state)) ?? null;
+      // Only update this scan's entry. A newer explicit scan may already own the cache.
+      entry.report = report;
+      entry.at = Date.now();
+      return report;
+    } finally {
+      entry.refreshing = false;
+    }
+  }
   function storage(root, state, fresh = false) {
     if (!opts.getStorageReport) return null;
-    const cached = storageCache.get(root);
-    if (!fresh && cached && Date.now() - cached.at < 15000) return cached.report;
-    const report = opts.getStorageReport(root, state) ?? null;
-    storageCache.set(root, { report, at: Date.now() });
-    return report;
+    const cached = lookup(storageCache, root);
+    if (fresh || !cached) {
+      const entry = remember(storageCache, root, {
+        report: cached?.report, at: cached?.at, refreshing: true
+      }, pinned);
+      entry.pending = refreshStorage(root, state, entry).finally(() => {
+        delete entry.pending;
+        if (entry.at === undefined && storageCache.get(root) === entry) storageCache.delete(root);
+      });
+      return entry.pending;
+    }
+    if (cached.at === undefined) return cached.pending;
+    if (!cached.refreshing && Date.now() - cached.at >= 60_000) {
+      cached.refreshing = true;
+      defer(() => {
+        // A fresh /api/storage request or eviction may have superseded this scan.
+        if (closing || storageCache.get(root) !== cached) return;
+        // Keep the last good snapshot on failure; the next poll can retry.
+        void refreshStorage(root, state, cached).catch(() => {});
+      });
+    }
+    return cached.report;
   }
   function setActiveRoot(value) {
     const resolved = rememberProject(value);
@@ -314,9 +435,9 @@ export function createDashboardServer(opts) {
         case 'GET /api/projects': {
           const globalSlots = discoverSlotProjects();
           const list = [];
-          for (const [pRoot, seenAt] of projects.entries()) {
+          for (const { root: pRoot, seenAt } of projects.values()) {
             let st;
-            try { st = stateForRoot(pRoot); } catch { st = { tasks: {} }; }
+            try { st = rawStateForRoot(pRoot); } catch { st = { tasks: {} }; }
             const tasks = Object.values(st?.tasks ?? {});
             const running = tasks.filter(t => t?.status === 'running' || t?.status === 'verifying').length;
             list.push({
@@ -334,15 +455,15 @@ export function createDashboardServer(opts) {
           let targetRoot;
           try { targetRoot = resolveQueryRoot(u); }
           catch (err) { return json({ error: err.message }, 400); }
-          const state = stateForRoot(targetRoot);
+          const state = enrichLiveTasks(rawStateForRoot(targetRoot), opts);
           return json({ ...state, max_concurrency: opts.getConcurrency?.() ?? state.max_concurrency,
-            storage: storage(targetRoot, state) });
+            storage: await storage(targetRoot, state) });
         }
         case 'GET /api/storage': {
           let targetRoot;
           try { targetRoot = resolveQueryRoot(u); }
           catch (err) { return json({ error: err.message }, 400); }
-          return json(storage(targetRoot, undefined, true));
+          return json(await storage(targetRoot, undefined, true));
         }
         case 'GET /api/log': {
           let targetRoot;
@@ -364,7 +485,7 @@ export function createDashboardServer(opts) {
           res.end(renderDashboardHtml());
       }
     } catch (err) {
-      if (!res.destroyed && !res.headersSent) json({ error: err.message }, 500);
+      if (!res.destroyed && !res.headersSent) json({ error: err?.message ?? String(err) }, 500);
     }
   });
   server.on('error', err => {
@@ -374,14 +495,15 @@ export function createDashboardServer(opts) {
   });
   let idleTimer;
   if (mode === 'standalone') {
+    const idleMs = opts.idleMs ?? 30 * 60 * 1000;
     server.once('listening', () => {
       idleTimer = setInterval(() => {
-        if (Date.now() - lastHit < 2 * 60 * 60 * 1000) return;
+        if (Date.now() - lastHit < idleMs) return;
         try {
           const tasks = Object.values(opts.loadState(activeRoot)?.tasks ?? {});
           if (!tasks.some(t => ['queued', 'running', 'verifying'].includes(t.status))) void close();
         } catch { /* transient filesystem failure: retry next tick */ }
-      }, 10 * 60 * 1000).unref();
+      }, Math.min(idleMs, 10 * 60 * 1000)).unref();
     });
   }
   server.once('close', () => clearInterval(idleTimer));
@@ -410,9 +532,9 @@ export async function runServeCommand(opts) {
 }
 
 const localUrl = port => `http://${LOCAL}:${port}`;
-async function healthy(url) {
+async function healthy(url, timeoutMs = 500) {
   try {
-    const r = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(500), redirect: 'error' });
+    const r = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
     return r.ok && (await r.json()).ok === true;
   } catch { return false; }
 }
@@ -440,9 +562,12 @@ export async function ensureDashboardServer({ root, scriptPath, port = DEFAULT_P
     { cwd: os.tmpdir(), detached: true, stdio: 'ignore', windowsHide: true });
   await new Promise((resolve, reject) => child.once('error', reject).once('spawn', resolve));
   child.unref();
-  for (let i = 0; i < 20; i++) {
-    await delay(150);
-    if (await healthy(url)) {
+  const deadline = performance.now() + 2000;
+  for (let i = 0; i < 40 && performance.now() < deadline; i++) {
+    await delay(50);
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) break;
+    if (await healthy(url, Math.min(500, remaining))) {
       await switchRoot(url, root); // another guard may have won the bind race
       return url;
     }
@@ -606,7 +731,12 @@ function dashboardClient() {
       return `范围越界（${count} 个文件）：${paths}${count > 4 ? ` 等 ${count} 个` : ''}`;
     }
     if (task.scope_ok !== false && task.status === 'failed') {
-      const offline = task.test_verification?.hint === 'offline_dependency_missing';
+      const verification = task.test_verification;
+      if (task.network_disconnected || verification?.status === 'NETWORK_DISCONNECTED' ||
+          verification?.reason === 'network_disconnected') {
+        return '网络连接中断 · 本轮未完成，请在网络恢复后重试';
+      }
+      const offline = verification?.hint === 'offline_dependency_missing';
       return [offline && '离线缺包（可开启 network_access 或在合流阶段统一联网验证）',
         task.commit_sha && `仅测试失败 · 代码已提交 (${task.commit_sha})`].filter(Boolean).join(' · ');
     }

@@ -39,6 +39,9 @@ function readLockInfo(file) {
     const raw = fs.readFileSync(file, 'utf8').trim();
     if (!raw) return { empty: true, mtimeMs: stat.mtimeMs };
     const parsed = JSON.parse(raw);
+    if (!Number.isSafeInteger(Number(parsed?.pid)) || Number(parsed.pid) <= 0) {
+      return { corrupt: true, mtimeMs: stat.mtimeMs };
+    }
     return { ...parsed, empty: false, mtimeMs: stat.mtimeMs };
   } catch (err) {
     if (err?.code === 'ENOENT') return null;
@@ -142,6 +145,8 @@ export async function acquireGlobalSlot({
   repoRoot = '',
   slotsDir = DEFAULT_SLOTS_DIR,
   pollMs = 400,
+  minFreeMemBytes = 0,
+  getFreeMem = () => os.freemem(),
   isPidAlive: pidAlive = isPidAlive,
   onWait,
   signal
@@ -151,11 +156,17 @@ export async function acquireGlobalSlot({
   installExitHook();
 
   const token = randomUUID();
-  let notifiedWait = false;
+  const status = () => getGlobalSlotStatus({ maxConcurrency: limit, slotsDir, isPidAlive: pidAlive });
+  let waitReason;
+  let interval = Number(pollMs);
 
   while (true) {
     if (signal?.aborted) throw new Error('等待全局并发槽位被取消');
-    for (let i = 0; i < limit; i++) {
+    const lowMemory = minFreeMemBytes > 0 && getFreeMem() < minFreeMemBytes;
+    const snapshot = lowMemory ? status() : null;
+    // Contenders that both saw an empty pool must race for the same first slot.
+    const candidates = lowMemory ? (snapshot.active ? 0 : 1) : limit;
+    for (let i = 0; i < candidates; i++) {
       const claimed = tryClaimSlot(slotsDir, i, { token, taskId, repo, repoRoot }, pidAlive);
       if (claimed) {
         heldLocks.set(claimed.file, token);
@@ -173,11 +184,14 @@ export async function acquireGlobalSlot({
         };
       }
     }
-    if (!notifiedWait) {
-      notifiedWait = true;
-      const status = getGlobalSlotStatus({ maxConcurrency: limit, slotsDir, isPidAlive: pidAlive });
-      onWait?.(status);
+    const reason = lowMemory ? 'memory' : 'capacity';
+    if (waitReason !== reason) {
+      waitReason = reason;
+      const info = snapshot?.active ? snapshot : status();
+      onWait?.(lowMemory ? { ...info, waiting_for_memory: true } : info);
     }
-    await delay(Math.max(20, pollMs));
+    const jitter = pollMs < 250 ? 0 : Math.random() * 0.1 * interval;
+    await delay(Math.max(20, interval - jitter));
+    if (pollMs >= 250) interval = Math.min(Math.max(1200, pollMs), interval * 2);
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "agy-codex-swarm",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "AGY Codex Swarm — Parallel Codex CLI worktree orchestrator skill for Antigravity & coding agents with live visual dashboard, glob scope guards, shell-unwrapping test-trace verification, and cross-window concurrency slots.",
   "type": "module",
   "license": "MIT",
@@ -27,7 +27,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "check": "node --check scripts/swarm.mjs scripts/verify.mjs scripts/dashboard.mjs scripts/storage.mjs scripts/slots.mjs",
+    "check": "node --check scripts/swarm.mjs && node --check scripts/verify.mjs && node --check scripts/dashboard.mjs && node --check scripts/storage.mjs && node --check scripts/slots.mjs",
     "test": "node --test scripts/verify.test.mjs scripts/dashboard.test.mjs scripts/storage.test.mjs scripts/slots.test.mjs scripts/swarm-integration.test.mjs"
   },
   "keywords": [

@@ -11,6 +11,45 @@ function tempDir(t) {
   return dir;
 }
 
+test('low memory admits one worker, then waits for recovery or the last release', async t => {
+  let free = 10;
+  const opts = {
+    slotsDir: tempDir(t), maxConcurrency: 3, minFreeMemBytes: 100,
+    getFreeMem: () => free, pollMs: 25, signal: AbortSignal.timeout(2000)
+  };
+  const first = await acquireGlobalSlot(opts);
+  const waits = [];
+  const next = () => acquireGlobalSlot({ ...opts, onWait: info => waits.push(info) });
+  const secondPending = next();
+  assert.equal(waits[0].waiting_for_memory, true);
+  assert.equal(waits[0].active, 1);
+  free = 100;
+  const second = await secondPending;
+  assert.equal(getGlobalSlotStatus(opts).active, 2);
+  first.release();
+  free = 0;
+  const thirdPending = next();
+  assert.equal(waits[1].waiting_for_memory, true);
+  assert.equal(waits[1].holders[0].slot, second.slot);
+  second.release();
+  const third = await thirdPending;
+  assert.equal(getGlobalSlotStatus(opts).active, 1);
+  third.release();
+});
+
+test('status tolerates incomplete and corrupt locks and reclaims them after the grace period', t => {
+  const slotsDir = tempDir(t);
+  const files = ['', '{', '{"pid":{"toString":null}}'].map((content, i) => {
+    const file = path.join(slotsDir, `slot-${i}.lock`);
+    fs.writeFileSync(file, content);
+    return file;
+  });
+  const status = () => getGlobalSlotStatus({ slotsDir, maxConcurrency: files.length });
+  assert.equal(status().active, files.length);
+  for (const file of files) fs.utimesSync(file, 0, 0);
+  assert.deepEqual(status(), { active: 0, holders: [], limit: files.length });
+});
+
 test('跨窗口全局并发锁：达到上限后阻塞排队，释放后立即获槽', async t => {
   const slotsDir = tempDir(t);
   const s1 = await acquireGlobalSlot({ maxConcurrency: 2, taskId: 'winA-1', repo: 'repoA', slotsDir, pollMs: 30 });

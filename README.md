@@ -15,14 +15,16 @@ Running multiple coding agents in parallel usually breaks down on file collision
 
 **agy-codex-swarm** fixes these at the orchestrator layer:
 
-- **Zero npm dependencies** — Pure Node.js `>=24` built-in ESM modules, verified by 62 automated unit and integration tests on Linux and Windows.
-- **Isolated Git Worktrees & Host-Assisted Commits** — Supports `write` coding workers and `readonly` audit workers. Codex never has to touch read-only `.git/` metadata; the host handles branch creation, `core.autocrlf=false` snapshots, pre-merges, and cleanup.
+- **Zero npm dependencies** — Pure Node.js `>=24` built-in ESM modules, verified by 112 automated unit and integration tests on Linux and Windows.
+- **Lean Codex Runtime by Default (`v1.1.0`)** — Explicitly disables unused MCP servers (`-c mcp_servers.<name>.enabled=false`), `notify`, plugins, apps, memories, multi-agent, hooks, and browser/computer-use features while keeping `code_mode_host` and `shell_snapshot` enabled so shell execution and coding stay 100% intact. Cuts real Windows worker peak RAM by ~72% WS / ~85% PM (578 MB → 163 MB), with manifest/task-level `runtime` opt-in overrides persisted for `resume`.
+- **Resource Guards & Auto `rg` Discovery** — Memory-aware admission (`memory_reserve_gb`), separate bounded host-test slot pool (`max_test_concurrency`), gentle CPU budgets (`GOMAXPROCS` / `CARGO_BUILD_JOBS`), shared repo `GOCACHE` (isolated `GOTMPDIR`/`TMP`/`TEMP`), manifest/task `env` pass-through, and automatic `rg.exe` injection into child `PATH`.
+- **Isolated Git Worktrees & Host-Assisted Commits** — Supports `write` coding workers and `readonly` audit workers with async worktree creation. Codex never has to touch read-only `.git/` metadata; the host handles branch creation, `core.autocrlf=false` snapshots, pre-merges, and cleanup.
 - **Glob Path-Scope Guards** — `allowed_paths` / `forbidden_paths` support directory prefixes (`dir/`), exact files, and globs (`*`, `**/`, `?`) with preflight typo warnings (`foo_` -> suggests `foo_*`) to prevent accidental cross-worker collisions.
-- **Windows & POSIX JSONL Test-Trace Verification** — Unwraps `powershell` / `pwsh` / `cmd /c` / `bash -lc` wrappers, handles multiline scripts and directory flags (`go -C`, `cargo --manifest-path`, `pnpm --dir`, `npm --prefix`), executes native test binaries directly on Windows so quoted `|` regexes are never mangled by `cmd.exe`, isolates `GOCACHE`, and detects offline missing-dependency errors (`offline_dependency_missing`).
-- **Live Dark-Mode Visual Dashboard** — In-process auto-failover guard (survives short-lived Windows shell exits), incremental DOM updates, real-time tail reading of Codex rollout `token_count` events, multi-project `?root=` tab locking, and multi-wave KPI filtering.
-- **Cross-Window Global Concurrency Semaphore** — Shared file-locked slot pool (`slots.mjs`) with dead-PID lock recovery so multiple open agent windows respect your hardware's global concurrency limit.
+- **Streaming JSONL Verification & Windows Safety** — Streams trace verification in 64 KiB chunks (handles 64 MiB+ traces under tight heap limits), unwraps `powershell` / `pwsh` / `cmd /c` / `bash -lc` wrappers, recognizes safe read-only `git -c` / `--no-optional-locks` / `git grep` / `go -C ... vet` / `Get-Process` checks, guards sandboxed Windows workers against Chromium/Playwright `0x80000003` popups, and fails fast on prolonged network reconnect loops (`network_fail_sec`) with effort-scaled timeouts (`1800s` for `high`/`max`) and `resume_hint`.
+- **Live Dark-Mode Visual Dashboard** — In-process auto-failover guard, 50 ms fast startup probe, coalesced 350 ms `state.json` writer, incremental DOM updates, cached rollout `token_count` tail reading, async non-blocking storage scans, persistent multi-project `?root=` tab locking, and multi-wave KPI filtering.
+- **Cross-Window Global Concurrency Semaphore** — Shared file-locked slot pool (`slots.mjs`) with dead-PID lock recovery, jittered backoff, and separate host-test pool so multiple open agent windows respect your hardware limits.
 - **Structured Risk Handoff & Quality Gates** — Write workers report `Out-of-Scope Risks & Broken Assumptions`, which `integrate` forwards automatically to the Integrator. Includes `accept` for documented manual override and an **Adversarial Readonly Review Gate** specification for high-risk protocol/state changes.
-- **Skill-Scoped Storage Accounting** — Tracks and optionally purges only `codex-swarm`'s own `.codex-swarm/logs` and matched Codex session rollout files without touching unrelated Codex sessions.
+- **Cross-Repo Storage Accounting & Log Pruning** — `storage --all` scans global Codex sessions once across all remembered/explicit repos without double-counting, and `cleanup --keep-logs <N> --prune-logs-days <D>` prunes stale logs while protecting active tasks and unrelated Codex sessions.
 
 ---
 
@@ -115,10 +117,12 @@ node scripts/swarm.mjs integrate \
 # 8. Merge verified integration branch & clean up worktrees/orphans
 node scripts/swarm.mjs cleanup --merge
 
-# 9. Inspect retained disk usage (only this skill's logs & matched sessions)
+# 9. Inspect retained disk usage (current repo or cross-repo --all)
 node scripts/swarm.mjs storage
+node scripts/swarm.mjs storage --all
 
-# 10. Optional: purge completed swarm logs & matched Codex rollout sessions
+# 10. Optional: prune old logs or purge completed swarm logs & matched sessions
+node scripts/swarm.mjs cleanup --keep-logs 10 --prune-logs-days 7
 node scripts/swarm.mjs cleanup --purge-sessions --purge-logs
 ```
 
@@ -133,6 +137,8 @@ npm test
 
 > In restricted Windows sandboxes where Node's test runner hits `spawn EPERM`, set `NODE_OPTIONS=--test-isolation=none`.
 
+**Windows browser tests:** The Codex sandbox can deny Mojo named pipes, causing Chromium or Electron to abort with `0x80000003` and a blocking Application Error dialog. Swarm prompts workers to avoid browser launches and overrides Playwright/Puppeteer download and browser paths only for Codex children. `SWARM_ALLOW_SANDBOX_BROWSER=1` disables only the environment overrides. For write tasks, use `"verify_mode": "always_host", "test_cmds": ["npx playwright test"]` so browser tests run with the host's browser settings.
+
 ---
 
 ## 简体中文说明
@@ -141,14 +147,17 @@ npm test
 
 ### 核心特性
 
-- **零依赖 & 高覆盖测试**：纯 Node.js `>=24` 原生 ESM，自带 62 项单元测试与集成测试（覆盖 Linux 与 Windows）。
-- **Git worktree 隔离与宿主代提交**：适配 Windows / Codex 沙箱 `.git` 只读限制，所有分支创建、快照提交（`core.autocrlf=false`）、预合并与孤儿清扫均由宿主自动完成。
+- **Windows 浏览器保护**：Codex 沙箱内启动 Chromium/Electron 可能触发 `0x80000003` 和阻塞弹窗。Swarm 自动提示子代理避免启动浏览器，仅为 Codex 子进程覆盖 Playwright/Puppeteer 下载与路径变量（`SWARM_ALLOW_SANDBOX_BROWSER=1` 只关闭变量覆盖）。写任务用 `"verify_mode": "always_host"`，将浏览器测试放入 `test_cmds` 交给宿主运行。
+- **零依赖 & 高覆盖测试**：纯 Node.js `>=24` 原生 ESM，自带 112 项单元测试与集成测试（覆盖 Linux 与 Windows）。
+- **默认轻量启动（`v1.1.0`）**：显式禁用 `~/.codex/config.toml` 中未按需开启的 MCP 服务、插件、记忆、多代理、Hooks、`notify` 及浏览器/桌面特性，同时保留 `code_mode_host` 与 `shell_snapshot` 确保 shell 零损。Windows 真机实测单 Worker 峰值内存降 **~72% WS / ~85% PM**（578 MB → 163 MB），支持 `runtime` 字段按任务恢复并供 `resume` 沿用。
+- **资源护栏与自动 `rg` 探测**：支持实时空闲内存准入（`memory_reserve_gb`）、独立宿主补测并发池（`max_test_concurrency`）、温和 CPU 预算（`GOMAXPROCS`/`CARGO_BUILD_JOBS`）、仓库级共享 `GOCACHE`、Manifest/任务级 `env` 透传，以及自动探测本机 `rg.exe` 注入子进程 `PATH`。
+- **Git worktree 隔离与宿主代提交**：适配 Windows / Codex 沙箱 `.git` 只读限制，支持异步创建 worktree；所有分支创建、快照提交（`core.autocrlf=false`）、预合并与孤儿清扫均由宿主自动完成。
 - **Glob 路径作用域门禁与预检**：`allowed_paths` / `forbidden_paths` 支持目录前缀（`dir/`）、单文件及 `*` / `**/` / `?` 通配，并在启动前预警疑似漏写 `*` 的文件前缀。
-- **Windows / POSIX 验痕与补测修复**：自动解包 `powershell` / `pwsh` / `cmd /c` / `bash -lc` 包装壳与多行脚本，识别带子目录参数的测试命令；Windows 宿主机直接以原生 argv 启动测试进程，彻底避免 `cmd.exe` 将 `-run "TestA|TestB"` 误拆成管道；内置 `GOCACHE` 隔离与离线缺包提示（`offline_dependency_missing`）。
-- **防掉线暗黑进程面板**：运行期进程内自动托管/接管、增量 DOM 刷新、实时尾读 Codex rollout `token_count`、多项目 `?root=` 标签锁定不串台、多波次 KPI 分组筛选。
-- **跨窗口全局并发锁**：基于原子锁文件实现跨窗口全局并发上限，支持死进程孤儿锁自动回收。
+- **流式验痕、断网早停与只读识别**：`analyzeJsonlTrace` 改为 64 KiB 分块流式解析；支持安全 `git -c` / `--no-optional-locks` / `git grep` / `go -C ... vet` / `Get-Process` 等只读后置命令识别，防止误触发宿主补测；内置连续断网早停熔断（`network_fail_sec`）、按推理档位缩放默认超时（`high`/`max` 默认 `1800s`）及 `resume_hint`。
+- **防掉线暗黑进程面板**：50 ms 快速探活、单项目 350 ms 合并写盘、增量 DOM 刷新、Rollout `token_count` 缓存 + 缺失负缓存、后台异步分批存储扫描、持久化多项目 `?root=` 标签锁定不串台、多波次 KPI 分组筛选。
+- **跨窗口全局并发锁**：基于原子锁文件实现跨窗口全局并发上限，支持死进程孤儿锁自动回收与有界抖动退避。
 - **工程化质量门禁**：Write Worker 强制上报 `Out-of-Scope Risks & Broken Assumptions` 并在 `integrate` 时自动汇总给 Integrator；支持 `accept` 人工放行；内置对抗性只读审查门禁（Adversarial Readonly Gate）与反哑巴 Mock 规范。
-- **精准留存空间统计与清理**：只统计并按需清理本 skill 自身产生的 `.codex-swarm/logs` 与匹配的 Codex 会话文件，绝不误删无关日常会话。
+- **跨仓库留存统计与日志裁剪**：`storage --all` 一次性扫描全局会话且不重复计数；`cleanup --keep-logs <N> --prune-logs-days <D>` 按数量/天数安全裁剪旧日志并自动保护活跃任务，绝不误删无关日常会话。
 
 ### 安装
 

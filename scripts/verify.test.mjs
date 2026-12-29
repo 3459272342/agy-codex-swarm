@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ChildProcess } from 'node:child_process';
 import {
   DEFAULT_TEST_RE, normRel, matchesPathRule, matchesPrefixRule, checkScope, precheckManifestPathRules,
   extractCommandInfo, extractUsage, isReadonlyCommand, analyzeJsonlTrace,
@@ -107,6 +108,38 @@ test('readonly wrappers, pipelines, comparisons, and checks', () => {
   ]) assert.equal(isReadonlyCommand(command), true, command);
 });
 
+test('read-only inspections allow literal directories and explicitly safe Git config', () => {
+  for (const cmd of [
+    'git -c core.safecrlf=false diff --check', 'git --no-optional-locks diff --check',
+    'git --no-pager grep -n foo', 'git --no-lazy-fetch -C "repo dir" -c CORE.QuotePath=false status',
+    'git -c core.safecrlf="false" -c "color.ui=never" log -SFOO',
+    "git -C 'C:\\work tree' --no-pager -c diff.algorithm=histogram -c diff.renames=true log",
+    'git -c core.autocrlf=input -c core.filemode=false rev-parse HEAD',
+    'git -c color.diff.meta=blue -c status.short=true -c grep.lineNumber=true -c i18n.logOutputEncoding=UTF-8 show',
+    'go -C backend vet ./...', 'go.exe -C "backend dir" vet ./...', 'go.exe vet ./...',
+    'Get-Process -Name go', 'Get-Process | Select-Object Id,Name',
+    'node --check file.mjs', 'node --check "some dir/file.mjs"', "node.exe --check 'file.js'"
+  ]) assert.equal(isReadonlyCommand(cmd), true, cmd);
+});
+
+test('Git globals and inspection pipelines cannot hide writes or external helpers', () => {
+  for (const cmd of [
+    'git -c core.fsmonitor=evil status', 'git -c diff.external=evil diff',
+    'git -c alias.status=!evil status', 'git -c core.pager=evil log',
+    ...['core.sshCommand', 'CORE.HOOKSPATH', 'credential.helper', 'filter.foo.clean',
+      'diff.foo.textconv', 'color.foo.textconv', 'unknown.key']
+      .map(key => 'git --no-pager -c color.ui=false -c ' + key + '=evil status'),
+    'git -c core.safecrlf diff', 'git -c core.safecrlf=false add x', 'git -C "bad;path" status',
+    'git -C repo extra diff', 'git --exec-path=bin log', 'git --git-dir .git status',
+    'git --no-pager grep --open-files-in-pager=evil foo', 'git grep -Oevil foo', 'git grep "-nOevil" foo',
+    'git -C repo diff --ext-diff', 'git -c core.safecrlf=false diff "--output=patch"',
+    'git --no-pager grep foo > file', 'git -C repo status | Out-File log',
+    'go -C backend vet -vettool=evil ./...', 'go.exe vet --vettool evil', 'go vet -o out ./...',
+    'go -C backend vet -toolexec=evil', 'go -C "bad|path" vet', 'go -C backend build vet',
+    'Get-Process | Stop-Process', 'Get-Process | ForEach-Object Stop-Process', 'Get-Process | Out-File log'
+  ]) assert.equal(isReadonlyCommand(cmd), false, cmd);
+});
+
 test('unknown or mutating segments and redirections invalidate a complete wrapper', () => {
   for (const command of [
     '', 'git status | unknown', 'git status || git diff', 'git status & git diff', 'git status &&',
@@ -171,6 +204,44 @@ test('successful test remains verified after wrapped readonly checks; accumulate
     thread_id: 'tid', verified: true, reason: 'ok', last_pass_cmd: 'bash -lc go test ./...', events_parsed: 7,
     usage: { input_tokens: 10, cached_input_tokens: 4, output_tokens: 5 }
   });
+});
+
+test('post-test Git checks and process inspection keep the original passing evidence', t => {
+  const trace = makeTrace(t);
+  const pass = executed('go test ./...');
+  const checks = [executed('git -c core.safecrlf=false diff --check'), executed('Get-Process -Name go')];
+  const result = trace([pass, ...checks, completed]);
+  assert.equal(result.verified, true);
+  assert.equal(result.last_pass_cmd, 'go test ./...');
+  assert.equal(trace([pass, ...checks, executed('Get-Process | Stop-Process'), completed]).verified, false);
+});
+
+test('streaming trace handles split UTF-8, oversized events, CRLF, damage and an unterminated final event', t => {
+  const file = path.join(tempDir(t), 'trace.jsonl');
+  assert.deepEqual(analyzeJsonlTrace(file), {
+    thread_id: null, verified: false, reason: 'turn_incomplete', last_pass_cmd: null, events_parsed: 0,
+    usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 }
+  });
+  const chunk = 64 * 1024;
+  const start = '{"padding":"';
+  const middle = '","thread_id":"';
+  // Place byte one of a four-byte code point at the very end of the first read.
+  const prefix = start + 'x'.repeat(chunk - 1 - start.length - middle.length) + middle;
+  const first = prefix + '🚀测试","token_usage":{"input_tokens":7}}';
+  const oversized = JSON.stringify({ text: 'y'.repeat(3 * chunk), item: { type: 'file_change' } });
+  const pass = JSON.stringify(executed('node --test'));
+  fs.writeFileSync(file, [first, pass, '{bad', '', 'null', oversized, pass, JSON.stringify(completed)].join('\r\n'));
+  t.mock.method(fs, 'readFileSync', () => assert.fail('whole trace read'));
+  const reads = t.mock.method(fs, 'readSync');
+  const result = analyzeJsonlTrace(file);
+  assert.deepEqual(result, {
+    thread_id: '🚀测试', verified: true, reason: 'ok', last_pass_cmd: 'node --test', events_parsed: 5,
+    usage: { input_tokens: 17, cached_input_tokens: 4, output_tokens: 2 }
+  });
+  assert.ok(reads.mock.callCount() >= 5);
+  for (const { arguments: args } of reads.mock.calls) assert.ok(args[3] <= chunk);
+  fs.appendFileSync(file, '\n' + JSON.stringify(executed('touch changed')) + '\n{"partial":');
+  assert.equal(analyzeJsonlTrace(file).reason, 'commands_run_after_last_passing_test');
 });
 
 test('trace requires passing evidence after all modifications and a completed turn', t => {
@@ -348,6 +419,53 @@ test('single command reports ordinary errors without an offline hint', async t =
   assert.equal(result.total_cmds, 1);
   assert.match(result.tail, /AssertionError/);
   assert.equal(result.hint, undefined);
+});
+
+test('post-kill deadline releases a child that never emits close', async t => {
+  const dir = tempDir(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const kill = t.mock.fn(), unref = t.mock.fn();
+  t.mock.method(ChildProcess.prototype, 'spawn', function () {
+    this.kill = kill;
+    this.unref = unref;
+    // No close event: simulate inherited stdio remaining open.
+  });
+  const killTree = t.mock.fn();
+  const pending = runFallbackTests(dir, 'node --version', { timeoutSec: 1, killProcessTree: killTree });
+  t.mock.timers.tick(1000);
+  assert.equal(killTree.mock.callCount(), 1);
+  assert.deepEqual(kill.mock.calls[0].arguments, ['SIGKILL']);
+  assert.equal(unref.mock.callCount(), 0);
+  t.mock.timers.tick(5000);
+  assert.equal(unref.mock.callCount(), 1);
+  const result = await pending;
+  assert.equal(result.status, 'FALLBACK_TIMEOUT');
+  assert.equal(result.exit_code, 124);
+  assert.match(result.tail, /TIMEOUT 1s/);
+});
+
+test('clean Windows pass deletes its output without reading it', { skip: process.platform !== 'win32' }, async t => {
+  const dir = tempDir(t);
+  const open = fs.openSync, read = fs.readSync;
+  let output, fd, reads = 0;
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    const handle = open(file, ...args);
+    if (/^swarm-test-.*\.log$/.test(path.basename(file))) {
+      output = file;
+      fd = handle;
+    }
+    return handle;
+  });
+  t.mock.method(fs, 'readSync', (handle, ...args) => {
+    if (handle === fd) reads++;
+    return read(handle, ...args);
+  });
+  const result = await runFallbackTests(dir, node("console.log('x'.repeat(200000))"));
+  assert.equal(result.status, 'FALLBACK_PASS', result.tail);
+  assert.equal(result.tail, '');
+  assert.ok(output);
+  assert.equal(reads, 0);
+  assert.equal(fs.existsSync(output), false);
 });
 
 test('timeout terminates the running command and skips remaining commands', async t => {

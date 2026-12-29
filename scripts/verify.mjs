@@ -220,8 +220,34 @@ function commandParts(command, depth = 0) {
   return parts;
 }
 
-const READONLY_TOOL = /^(?:ls|dir|pwd|cat|head|tail|Get-Content|Select-String|Get-ChildItem|rg|grep|findstr|echo|Write-Host|wc|sha256sum|Get-FileHash|Test-Path|Get-Item|Measure-Object|Select-Object|Where-Object|Sort-Object|Format-Table|Format-List)(?:\s|$)/i;
+const READONLY_TOOL = /^(?:ls|dir|pwd|cat|head|tail|Get-Content|Select-String|Get-ChildItem|Get-Process|rg|grep|findstr|echo|Write-Host|wc|sha256sum|Get-FileHash|Test-Path|Get-Item|Measure-Object|Select-Object|Where-Object|Sort-Object|Format-Table|Format-List)(?:\s|$)/i;
 const WRITE_TOOL = /(?:^|[\s'"\\/])(?:Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|New-Item|tee|rm|mv|cp|touch|mkdir|sed\s+-\S*i|git\s+(?:add|commit|checkout|switch|reset|apply|clean|rm|mv|merge|rebase)|(?:p?npm|cargo)\s+(?:install|add)|python[\d.]*|node\s+(?:-e|--eval))(?:\s|['"=]|$)/i;
+
+const SAFE_GIT_KEY = /^(?:core\.(?:safecrlf|autocrlf|quotepath|filemode)|diff\.(?:algorithm|renames)|(?:color|status|grep|i18n)(?:\.[a-z][a-z0-9-]*)+)$/i;
+
+// Consume exactly one literal argument, keeping -C (directory) distinct from
+// -c (Git config). Never search ahead for a familiar subcommand.
+function skipLiteralOption(args) {
+  const option = /^(-[Cc])\s+((?:[a-zA-Z0-9.-]+=)?(?:"[^'"]+"|'[^'"]+')|[^\s'"]+)\s+/.exec(args);
+  if (!option) return '';
+  const value = option[2].replace(/['"]/g, '');
+  if (/[;&|$%^!*?\[\]]/.test(value) || value.endsWith('\\')) return '';
+  if (option[1] === '-c') {
+    const key = /^([^=]+)=/.exec(value)?.[1];
+    if (!key || !SAFE_GIT_KEY.test(key) || /\.textconv$/i.test(key)) return '';
+  }
+  return args.slice(option[0].length);
+}
+
+function readonlyGit(args) {
+  while (args.startsWith('-')) {
+    const flag = /^--(?:no-optional-locks|no-pager|no-lazy-fetch)\s+/.exec(args);
+    args = flag ? args.slice(flag[0].length) : skipLiteralOption(args);
+  }
+  // Git grep also accepts a pager command attached to short -O.
+  if (/^grep(?:\s|$)/i.test(args)) return !/\s-[a-zA-Z]*O/.test(args.replace(/['"]/g, ''));
+  return /^(?:status|diff|log|show|rev-parse|ls-files)(?:\s|$)/i.test(args);
+}
 
 function readonlyPart(part) {
   const unquoted = part.replace(/['"]/g, '');
@@ -229,13 +255,17 @@ function readonlyPart(part) {
   // Only allow simple property comparisons in PowerShell filter blocks.
   const plain = part.replace(/^Where-Object\s+\{\s*\$_(?:\.\w+)*\s+-(?:gt|lt|ge|le|eq|ne)\s+(?:-?\d+|\$\w+|'[^']*'|"[^"]*")\s*\}$/i, 'Where-Object');
   if (/[{}()]|%[^%]+%|\s-(?:OutVariable|PipelineVariable|ErrorVariable|ov|pv|ev)\b/i.test(plain)) return false;
-  if (/\s(?:--(?:output|ext-diff|pre|open-files-in-pager|generateTrace|generateCpuProfile|tsBuildInfoFile)|-vettool|-o)(?:[=\s]|$)/i.test(unquoted)) return false;
+  if (/\s(?:--(?:output|ext-diff|textconv|pre|open-files-in-pager|generateTrace|generateCpuProfile|tsBuildInfoFile)|--?(?:vettool|toolexec|o))(?:[=\s]|$)/i.test(unquoted)) return false;
   if (READONLY_TOOL.test(part)) return true;
   if (/^git\s+branch(?:\s|$)/i.test(part)) {
     return /^git\s+branch(?:\s+(?:-[arv]+|--(?:list|all|remotes|show-current|verbose|no-color)))*$/i.test(part);
   }
-  if (/^git\s+(?:status|diff|log|show|rev-parse|ls-files)(?:\s|$)/i.test(part)) return true;
-  if (/^(?:go\s+vet|cargo\s+check|pnpm(?:\.cmd)?\s+(?:run\s+)?typecheck|npm(?:\.cmd)?\s+run\s+typecheck)(?:\s|$)/i.test(part)) return true;
+  if (/^git\s/i.test(part)) return readonlyGit(part.replace(/^git\s+/i, ''));
+  if (/^go(?:\.exe)?\s/i.test(part)) {
+    const args = part.replace(/^go(?:\.exe)?\s+/i, '');
+    return /^vet(?:\s|$)/i.test(args.startsWith('-C') ? skipLiteralOption(args) : args);
+  }
+  if (/^(?:cargo\s+check|pnpm(?:\.cmd)?\s+(?:run\s+)?typecheck|npm(?:\.cmd)?\s+run\s+typecheck)(?:\s|$)/i.test(part)) return true;
   if (/^tsc(?:\.cmd)?\s/i.test(part)) {
     return /\s--noEmit(?:\s|$)/i.test(part) && !/\s--noEmit\s+false\b/i.test(unquoted);
   }
@@ -267,9 +297,35 @@ export function classifyCommand(command, customTest) {
   return parts.every(readonlyPart) ? 'readonly' : 'other';
 }
 
+function* traceLines(file) {
+  if (!fs.existsSync(file)) return;
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    const decoder = new StringDecoder('utf8');
+    let partial = '';
+    for (;;) {
+      const n = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (!n) break;
+      const chunk = decoder.write(buffer.subarray(0, n));
+      // Search only new text: a single event may span many chunks.
+      let start = 0;
+      for (let end; (end = chunk.indexOf('\n', start)) !== -1; start = end + 1) {
+        const line = partial + chunk.slice(start, end);
+        partial = '';
+        yield line.endsWith('\r') ? line.slice(0, -1) : line;
+      }
+      partial += chunk.slice(start);
+    }
+    partial += decoder.end();
+    if (partial) yield partial;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function analyzeJsonlTrace(jsonlPath, testPatternStr) {
   const customTest = testPatternStr ? new RegExp(testPatternStr, 'i') : null;
-  const lines = fs.existsSync(jsonlPath) ? fs.readFileSync(jsonlPath, 'utf8').split(/\r?\n/) : [];
   let threadId = null;
   let turnCompleted = false;
   let lastPass = -1;
@@ -281,7 +337,7 @@ export function analyzeJsonlTrace(jsonlPath, testPatternStr) {
   let eventsParsed = 0;
   const usage = { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 };
 
-  for (const line of lines) {
+  for (const line of traceLines(jsonlPath)) {
     if (!line.trim()) continue;
     let ev;
     try { ev = JSON.parse(line); } catch { continue; }
@@ -339,7 +395,7 @@ function stopTree(child) {
   if (!child.pid) return;
   if (process.platform === 'win32') {
     const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-      stdio: 'ignore', windowsHide: true
+      stdio: 'ignore', windowsHide: true, timeout: 5000
     });
     if (result.status !== 0) child.kill();
   } else {
@@ -397,7 +453,7 @@ async function runOne(cwd, command, { timeoutSec = 300, env, killProcessTree = s
     hint ??= detectOfflineDependencyHint(combined);
     combined = combined.slice(-16000);
   };
-  let outputPath, fd, timer;
+  let outputPath, fd, timer, killDeadline;
   let timedOut = false;
   let code;
   try {
@@ -412,24 +468,33 @@ async function runOne(cwd, command, { timeoutSec = 300, env, killProcessTree = s
     });
     child.stdout?.setEncoding('utf8').on('data', append);
     child.stderr?.setEncoding('utf8').on('data', append);
-    if (timeoutSec > 0) {
+    code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+      if (!(timeoutSec > 0)) return;
       timer = setTimeout(() => {
         timedOut = true;
+        // A descendant may keep inherited pipes open after the parent exits.
+        killDeadline = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.unref();
+          resolve(null);
+        }, 5000);
         try { killProcessTree(child); } catch { stopTree(child); }
         if (!child.killed && child.exitCode === null) child.kill('SIGKILL');
       }, timeoutSec * 1000);
       timer.unref();
-    }
-    code = await new Promise((resolve, reject) => {
-      child.once('error', reject);
-      child.once('close', resolve);
     });
-    if (windows) {
+    if (windows && (code !== 0 || timedOut)) {
       const decoder = new StringDecoder('utf8');
       const buf = Buffer.allocUnsafe(65536);
+      // Never chase new output from a surviving descendant.
+      const size = fs.fstatSync(fd).size;
       let offset = 0;
-      let n;
-      while ((n = fs.readSync(fd, buf, 0, buf.length, offset)) > 0) {
+      while (offset < size) {
+        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - offset), offset);
+        if (!n) break;
         append(decoder.write(buf.subarray(0, n)));
         offset += n;
       }
@@ -440,6 +505,7 @@ async function runOne(cwd, command, { timeoutSec = 300, env, killProcessTree = s
     code = 1;
   } finally {
     clearTimeout(timer);
+    clearTimeout(killDeadline);
     if (fd !== undefined) {
       fs.closeSync(fd);
       fs.rmSync(outputPath, { force: true, maxRetries: 3 });

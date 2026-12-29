@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { recordSessionIds, loadRecordedSessionIds, collectStorageReport, formatStorageSummary,
-  purgeSwarmSessions, purgeSwarmLogs } from './storage.mjs';
+import { recordSessionIds, loadRecordedSessionIds, collectStorageReport, collectStorageReportAsync, formatStorageSummary,
+  collectMultiRepoStorageReport, pruneSwarmLogs, purgeSwarmSessions, purgeSwarmLogs } from './storage.mjs';
 
 const zero = { removed_files: 0, freed_bytes: 0, freed_mb: 0 };
 const id = 'thread_A-123', second = 'thread_B-456';
@@ -34,6 +34,32 @@ test('兼容两种历史格式，追加去重；合并任务不修改历史', t 
     { thread_id: id }, { thread_id: 'task-only' }, {}, { thread_id: '' }, null,
   ] }), [id, second, 'task-only']);
   assert.deepEqual(loadRecordedSessionIds(root), [id, second]);
+});
+
+test('重复记录已有会话不创建临时文件或重写历史', t => {
+  const { root, swarm } = fixture(t);
+  const original = JSON.stringify([id, second, id]);
+  const history = put(swarm, 'session-history.json', original);
+  const writes = t.mock.method(fs, 'writeFileSync');
+  const renames = t.mock.method(fs, 'renameSync');
+  assert.deepEqual(recordSessionIds(root, [second, id, second, null, ' ']), [id, second]);
+  assert.deepEqual(recordSessionIds(root, []), [id, second]);
+  assert.equal(writes.mock.callCount(), 0);
+  assert.equal(renames.mock.callCount(), 0);
+  assert.equal(fs.readFileSync(history, 'utf8'), original);
+  assert.deepEqual(recordSessionIds(root, ['new-thread']), [id, second, 'new-thread']);
+  assert.equal(writes.mock.callCount(), 1);
+  assert.equal(renames.mock.callCount(), 1);
+  assert.deepEqual(loadRecordedSessionIds(root), [id, second, 'new-thread']);
+});
+
+test('损坏的历史即使没有新增有效 ID 也会恢复', t => {
+  const { root, swarm } = fixture(t);
+  const history = put(swarm, 'session-history.json', '{"session_ids": [');
+  const warn = t.mock.method(console, 'warn', () => {});
+  assert.deepEqual(recordSessionIds(root, [' ', null]), []);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(history, 'utf8')), { session_ids: [] });
 });
 
 test('历史 JSON 截断时仍可读取、按任务统计和按指定 ID 清理', t => {
@@ -70,7 +96,7 @@ test('历史结构无效时告警并返回空数组，记录新 ID 后恢复合�
   assert.equal(warn.mock.callCount(), 2);
 });
 
-test('统计嵌套目录，按文件名匹配且不重复计数，格式化中文单行摘要', t => {
+test('统计嵌套目录，按文件名匹配且不重复计数，格式化中文单行摘要', async t => {
   const { root, sessions, opts, swarm } = fixture(t);
   recordSessionIds(root, [id]);
   const historySize = fs.statSync(path.join(swarm, 'session-history.json')).size;
@@ -81,7 +107,9 @@ test('统计嵌套目录，按文件名匹配且不重复计数，格式化中�
   const sizes = { logs: 524288, reports: 10, specs: 20, tmp: 30, worktrees: 40 };
   for (const [group, size] of Object.entries(sizes)) put(swarm, `${group}/nested/file`, size);
   put(swarm, 'constructor/file', 100);
-  const report = collectStorageReport(root, { ...opts, state: { tasks: [{ thread_id: second }] } });
+  const options = { ...opts, state: { tasks: [{ thread_id: second }] } };
+  const report = collectStorageReport(root, options);
+  assert.deepEqual(await collectStorageReportAsync(root, options), report);
   assert.deepEqual(report.codex_sessions, {
     dir: sessions, total_files: 4, total_bytes: 1071776, total_mb: 1.02,
     swarm_matched_files: 2, swarm_matched_bytes: 1066576, swarm_matched_mb: 1.02,
@@ -105,7 +133,58 @@ test('缺失目录视为零，统计与清理不创建目录', t => {
   assert.equal(report.swarm_dir.total_mb, 0);
   assert.deepEqual(purgeSwarmLogs(root), zero);
   assert.deepEqual(purgeSwarmSessions(root, [id], opts), zero);
+  assert.deepEqual(pruneSwarmLogs(root, { keepCount: 0 }), { deleted_files: 0, freed_bytes: 0, freed_mb: 0, kept_files: 0 });
   assert.equal(fs.existsSync(root), false);
+});
+
+test('multi-repo storage scans sessions once, counts shared files once globally and sorts by combined size', t => {
+  const { root, swarm, sessions, opts } = fixture(t);
+  const other = path.resolve(root, '..', 'other');
+  const history = put(swarm, 'session-history.json', JSON.stringify([id]));
+  const firstBytes = fs.statSync(history).size + 524288;
+  put(swarm, 'logs/demo.jsonl', 524288);
+  put(path.join(other, '.codex-swarm'), 'nested/file', 262144);
+  put(sessions, `2026/rollout-${id}.jsonl`, 262144);
+  put(sessions, `2026/rollout-${id}-${second}.jsonl`, 262144);
+  put(sessions, `rollout-${second}.jsonl`, 1048576);
+  put(sessions, `${second}.jsonl.bak`, 300);
+  put(sessions, 'unrelated.jsonl', 500);
+  const roots = [root, root + path.sep + '.', other];
+  if (process.platform === 'win32') roots.push(other.toUpperCase());
+  const reads = t.mock.method(fs, 'readdirSync');
+  const report = collectMultiRepoStorageReport(roots, { ...opts, statesByRoot: {
+    [other]: { repo_name: 'second', tasks: { a: { thread_id: id }, b: { thread_id: second } } }
+  } });
+  for (const dir of [sessions, path.join(sessions, '2026'), swarm]) {
+    assert.equal(reads.mock.calls.filter(call => call.arguments[0] === dir).length, 1, dir);
+  }
+  assert.deepEqual(report, {
+    repos: [
+      { root: other, repo_name: 'second', swarm_bytes: 262144, swarm_mb: 0.25,
+        matched_sessions_files: 3, matched_sessions_bytes: 1572864, matched_sessions_mb: 1.5,
+        combined_bytes: 1835008, combined_mb: 1.75 },
+      { root, repo_name: 'repo', swarm_bytes: firstBytes, swarm_mb: 0.5,
+        matched_sessions_files: 2, matched_sessions_bytes: 524288, matched_sessions_mb: 0.5,
+        combined_bytes: firstBytes + 524288, combined_mb: 1 }
+    ],
+    total_swarm_bytes: firstBytes + 262144, total_swarm_mb: 0.75,
+    total_sessions_bytes: 1572864, total_sessions_mb: 1.5, total_sessions_files: 3,
+    combined_bytes: firstBytes + 1835008, combined_mb: 2.25,
+    summary_zh: '跨 2 个仓库留存 2.25 MB（.codex-swarm/ 0.75 MB；匹配 Codex 会话 3 个，1.50 MB）'
+  });
+});
+
+test('multi-repo storage combines custom history with live state without creating missing roots', t => {
+  const { root, sessions, opts } = fixture(t);
+  const missing = path.join(root, 'missing');
+  put(root, 'custom/session-history.json', JSON.stringify({ session_ids: [id] }));
+  put(sessions, `${id}.jsonl`, 17);
+  put(sessions, `${second}.jsonl`, 21);
+  const report = collectMultiRepoStorageReport([missing, root], { ...opts, swarmDirName: 'custom',
+    statesByRoot: { [root]: { tasks: [{ thread_id: second }] } } });
+  assert.equal(report.repos[0].matched_sessions_bytes, 38);
+  assert.equal(report.repos[1].combined_bytes, 0);
+  assert.equal(fs.existsSync(missing), false);
 });
 
 test('精准清理仅作用于合法 ID 与 .jsonl 文件；保留无关内容和历史', t => {
@@ -141,7 +220,7 @@ test('自定义工作目录：日志清理保留目录、报告和默认目录',
   assert.throws(() => purgeSwarmLogs(root, { swarmDirName: '..' }));
 });
 
-test('不跟随指向外部目录的符号链接或 Windows junction', t => {
+test('不跟随指向外部目录的符号链接或 Windows junction', async t => {
   const { root, swarm, sessions, opts } = fixture(t);
   const external = path.join(root, 'external');
   const file = put(external, `logs/${id}.jsonl`, 'stay');
@@ -149,7 +228,101 @@ test('不跟随指向外部目录的符号链接或 Windows junction', t => {
   fs.symlinkSync(external, path.join(sessions, 'redirect'), 'junction');
   fs.symlinkSync(external, swarm, 'junction');
   assert.equal(collectStorageReport(root, opts).combined_bytes, 0);
+  assert.equal((await collectStorageReportAsync(root, opts)).combined_bytes, 0);
   assert.deepEqual(purgeSwarmSessions(root, [id], opts), zero);
   assert.deepEqual(purgeSwarmLogs(root), zero);
+  assert.equal(pruneSwarmLogs(root, { keepCount: 0 }).deleted_files, 0);
   assert.equal(fs.readFileSync(file, 'utf8'), 'stay');
+});
+
+const now = Date.UTC(2026, 5, 1);
+function logAt(swarm, name, daysAgo, size) {
+  const file = put(swarm, 'logs/' + name, size);
+  const time = new Date(now - daysAgo * 86400000);
+  fs.utimesSync(file, time, time);
+  return file;
+}
+
+test('log quota skips active task attempts, nested files and unrelated names', t => {
+  const { root, swarm } = fixture(t);
+  const protectedNames = ['a.b.jsonl', 'a.b-r2.jsonl', 'a.b-last.txt', 'a.b-r12-last.txt',
+    'active-r2.jsonl', 'active-r2-r1-last.txt'];
+  if (process.platform === 'win32') protectedNames.push('A.B-r3.jsonl');
+  const keep = protectedNames.map(name => logAt(swarm, name, 0, 20));
+  for (const name of ['nested/old.jsonl', 'task.jsonl.bak', 'other.txt', 'dashboard.log']) {
+    keep.push(logAt(swarm, name, 10, 100));
+  }
+  const newest = logAt(swarm, 'z-last.txt', 1, 12);
+  const old = logAt(swarm, 'a.b-other.jsonl', 3, 524288);
+  const older = logAt(swarm, 'axb-r2-last.txt', 5, 22);
+  const excludeTaskIds = ['a.b', 'active-r2'];
+  assert.deepEqual(pruneSwarmLogs(root, { keepCount: 1, excludeTaskIds }), {
+    deleted_files: 2, freed_bytes: 524310, freed_mb: 0.5, kept_files: protectedNames.length + 1
+  });
+  assert.equal(fs.existsSync(old), false);
+  assert.equal(fs.existsSync(older), false);
+  assert.ok(fs.existsSync(newest));
+  assert.equal(pruneSwarmLogs(root, { keepCount: 0, maxAgeDays: 1, now, excludeTaskIds }).deleted_files, 1);
+  for (const file of keep) assert.ok(fs.existsSync(file), file);
+});
+
+test('log age is strict and either rule can independently mark files for pruning', t => {
+  const { root, swarm } = fixture(t);
+  const other = put(swarm, 'logs/untouched.jsonl', 7);
+  const custom = path.join(root, 'custom');
+  const options = { now, swarmDirName: 'custom' };
+  const fresh = logAt(custom, 'fresh.jsonl', 0.5, 4);
+  const boundary = logAt(custom, 'boundary.jsonl', 1, 8);
+  const expired = logAt(custom, 'old-last.txt', 1.5, 16);
+  for (const invalid of [{}, { keepCount: -1, maxAgeDays: 0 }, { keepCount: 0.5, maxAgeDays: '1' }]) {
+    assert.deepEqual(pruneSwarmLogs(root, { ...options, ...invalid }),
+      { deleted_files: 0, freed_bytes: 0, freed_mb: 0, kept_files: 3 });
+  }
+  assert.deepEqual(pruneSwarmLogs(root, { ...options, maxAgeDays: 1 }),
+    { deleted_files: 1, freed_bytes: 16, freed_mb: 0, kept_files: 2 });
+  assert.equal(fs.existsSync(expired), false);
+  assert.ok(fs.existsSync(boundary));
+  assert.equal(pruneSwarmLogs(root, { ...options, keepCount: 2, maxAgeDays: 0.75 }).freed_bytes, 8);
+  assert.ok(fs.existsSync(fresh));
+  assert.equal(pruneSwarmLogs(root, { ...options, keepCount: 0, maxAgeDays: 5 }).freed_bytes, 4);
+  assert.ok(fs.existsSync(other));
+  assert.throws(() => pruneSwarmLogs(root, { swarmDirName: '..', keepCount: 0 }));
+});
+
+test('pruning skips junctions at the root and logs directory', t => {
+  const { root, swarm } = fixture(t);
+  const logs = path.join(swarm, 'logs');
+  const external = path.join(root, 'external');
+  const file = put(external, 'demo.jsonl', 'keep');
+  fs.mkdirSync(swarm);
+  fs.symlinkSync(external, logs, 'junction');
+  assert.equal(pruneSwarmLogs(root, { keepCount: 0 }).deleted_files, 0);
+  fs.unlinkSync(logs);
+  fs.mkdirSync(logs);
+  const local = put(logs, 'demo.jsonl', 'log');
+  const alias = path.resolve(root, '..', 'alias');
+  fs.symlinkSync(root, alias, 'junction');
+  assert.equal(pruneSwarmLogs(alias, { keepCount: 0 }).deleted_files, 0);
+  assert.ok(fs.existsSync(local));
+  assert.deepEqual(pruneSwarmLogs(root, { keepCount: 0 }),
+    { deleted_files: 1, freed_bytes: 3, freed_mb: 0, kept_files: 0 });
+  assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
+});
+
+test('pruning ignores a symbolic link named like a log file', t => {
+  const { root, swarm } = fixture(t);
+  const file = put(root, 'outside/demo.jsonl', 'keep');
+  const logs = path.join(swarm, 'logs');
+  fs.mkdirSync(logs, { recursive: true });
+  const link = path.join(logs, 'link.jsonl');
+  try { fs.symlinkSync(file, link, 'file'); }
+  catch (err) {
+    if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+    t.diagnostic('No file symlink privilege; checking a real Windows junction instead');
+    fs.symlinkSync(path.dirname(file), link, 'junction');
+  }
+  assert.deepEqual(pruneSwarmLogs(root, { keepCount: 0 }),
+    { deleted_files: 0, freed_bytes: 0, freed_mb: 0, kept_files: 0 });
+  assert.ok(fs.lstatSync(link).isSymbolicLink());
+  assert.equal(fs.readFileSync(file, 'utf8'), 'keep');
 });

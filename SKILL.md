@@ -80,8 +80,13 @@ node "<SKILL_DIR>/scripts/swarm.mjs" config --check
 - `test_cmds`：宿主按数组顺序补测，兼容单字符串 `"test_cmd": "npm test"`；只读任务跳过测试。
 - `allowed_paths` / `forbidden_paths` 均支持目录前缀 `backend/internal/auth/`、精确单文件 `backend/go.mod`、文件通配 `backend/internal/service/openai_codex_*.go` 和 `backend/**/config_*.ts`。`*` 不跨目录，`?` 匹配单个非斜杠字符，`**/` 匹配零层或多层目录。`run` 启动 Worker 前预检规则，疑似漏写 `*` 时警告；越界标记 `SCOPE_VIOLATION` 并拒绝提交脏改动。
 - `add_dirs` / `network_access`: 需要访问共享依赖缓存（如 `D:\GoWorkspace`、`D:\.pnpm-store`）或在线安装依赖时按需填写；每个任务还会自动获得私有可写 `.codex-swarm/tmp/<id>` 目录。
+- `runtime`（可选，默认 `lean` 轻量模式）：默认显式禁用 `~/.codex/config.toml` 中配置的 MCP 服务（`-c mcp_servers.<name>.enabled=false`）、`notify`、`plugins`/`apps`/`memories`/`multi_agent`/`hooks` 及浏览器/桌面插件（保留 `code_mode_host` 与 `shell_snapshot` 确保 shell 正常），大幅降低单 Worker 内存；单任务或顶层可通过 `runtime: { "profile": "inherit" }` 或按需白名单 `{ "mcp": ["rea"], "plugins": true, "browser": true, "memories": true, "multi_agent": true, "hooks": "inherit", "notify": true }` 恢复，`resume` 自动沿用（环境变量覆盖：`SWARM_RUNTIME_PROFILE=inherit`、`SWARM_KEEP_HOOKS=1`）。
+- `resources`（可选）：控制资源护栏——`memory_reserve_gb`（内存余量阈值，≥16 GiB 默认 `4`，`<16 GiB` 默认 `1.5`，`0` 关闭，环境变量 `SWARM_MEM_RESERVE_GB`）、`max_test_concurrency`（宿主补测独立并发池，默认 `2`，环境变量 `SWARM_MAX_TEST_CONCURRENCY`）、`cpu_budget`（为 Codex 与补测注入温和的 `GOMAXPROCS` / `CARGO_BUILD_JOBS` 等默认值，`0` 关闭，环境变量 `SWARM_CPU_BUDGET`）、`shared_go_cache`（默认 `true`，复用 `.codex-swarm/cache/go-build`；设 `OMB_SWARM_GOCACHE` 优先覆盖，`false` 退回每任务独立缓存；`GOTMPDIR`/`TMP`/`TEMP` 始终按任务隔离）。
+- `env`（可选，顶层与任务级）：透传给 Codex 子进程与宿主补测的自定义环境变量（如 `{"CGO_ENABLED":"0"}`），任务级覆盖顶层，并持久化供 `resume` 沿用。
+- `network_fail_sec`（可选，默认 `60`，`0` 关闭，环境变量 `SWARM_NETWORK_FAIL_SEC`）：连续 5 次以上网络重连错误且持续达到阈值时早停熔断（标为 `NETWORK_DISCONNECTED` 并附 `resume_hint`）。
 - `verify_mode`: `"trace_or_fallback"`（默认，验 JSONL 痕迹，测试后再执行非只读命令或未测过才补跑）或 `"always_host"`（总是由宿主补跑全部校验命令）。
-- `timeout_sec`: 单任务超时熔断秒数（默认 `1200`）。
+- **Windows 浏览器测试**：Codex 沙箱拒绝创建 Mojo 命名管道，启动 Chromium/Electron（包括通过 Playwright/Puppeteer 启动）可能触发 `0x80000003` 和阻塞弹窗。Swarm 自动提示子代理不要启动浏览器，仅在 Codex 子进程中覆盖下载和浏览器路径变量；`SWARM_ALLOW_SANDBOX_BROWSER=1` 只关闭环境变量保护。写任务使用 `"verify_mode": "always_host", "test_cmds": ["npx playwright test"]`，由宿主运行浏览器测试。
+- `timeout_sec`: 单任务超时熔断秒数（未显式设置时按推理档位缩放：`high`/`xhigh`/`ultra`/`max` 默认 `1800`，`low`/`medium` 默认 `1200`）。超时或断网时若存在 `thread_id`，返回 `resumable: true` 与 `resume_hint`。
 
 ---
 
@@ -154,5 +159,5 @@ node "<SKILL_DIR>/scripts/swarm.mjs" config --check
 多波次（Wave 1/2/3…）时，`run` 默认保留历史任务。各波次使用不同的任务 ID，重用 ID 会更新同一条记录。用 `--reset` 可清空历史任务。进程面板自动按波次分组，KPI 默认只统计当前活跃波次，可切换至历史波次或全部波次。
 
 ### 留存空间：每次完成必报
-- 每次 `run`、`resume`、`integrate` 或 `cleanup` 完成，必须读取 `swarm.mjs` 返回 JSON 中的 `storage` 字段，或执行 `node "<SKILL_DIR>/scripts/swarm.mjs" storage` 查看当前明细。**只向用户汇报本 skill 自身产生的多余留存空间**（即 `summary_zh`：本仓库 `.codex-swarm/` 大小 + 已匹配的本 skill Codex 会话大小 + 两者合计 `combined_mb`），不要把用户平时正常使用 Codex 产生的无关会话算入。
-- 默认不自动删除 Codex 会话，以保留 `resume` 返工能力。仅当用户要求释放空间时，可执行 `node "<SKILL_DIR>/scripts/swarm.mjs" cleanup --purge-sessions --purge-logs` 清理已匹配的 swarm 会话和日志。
+- 每次 `run`、`resume`、`integrate` 或 `cleanup` 完成，必须读取 `swarm.mjs` 返回 JSON 中的 `storage` 字段，或执行 `node "<SKILL_DIR>/scripts/swarm.mjs" storage` 查看当前明细；也可用 `storage --all [--roots "a,b"]` 汇总跨仓库留存空间。**只向用户汇报本 skill 自身产生的多余留存空间**（即 `summary_zh`：本仓库 `.codex-swarm/` 大小 + 已匹配的本 skill Codex 会话大小 + 两者合计 `combined_mb`），不要把用户平时正常使用 Codex 产生的无关会话算入。
+- 默认不自动删除 Codex 会话，以保留 `resume` 返工能力。仅当用户要求释放空间时，可执行 `node "<SKILL_DIR>/scripts/swarm.mjs" cleanup --purge-sessions --purge-logs`（或按数量/天数裁剪旧日志：`cleanup --keep-logs 10 --prune-logs-days 7`）。

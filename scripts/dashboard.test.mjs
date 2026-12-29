@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Script, runInNewContext } from 'node:vm';
 import {
-  createDashboardServer, ensureDashboardServer, projectDashboardUrl, readLiveRolloutUsage, readTaskLogTail,
+  createDashboardServer, ensureDashboardServer, loadKnownProjects, projectDashboardUrl, readLiveRolloutUsage, readTaskLogTail,
   renderDashboardHtml, runServeCommand, startDashboardGuard
 } from './dashboard.mjs';
 
@@ -25,7 +25,7 @@ const line = (type, fields) => JSON.stringify({ type, ...fields });
 const item = (type, fields) => line('item.completed', { item: { type, ...fields } });
 const urlOf = server => `http://127.0.0.1:${server.address().port}`;
 async function start(t, opts) {
-  const d = createDashboardServer(opts);
+  const d = createDashboardServer({ persistProjects: false, ...opts });
   t.after(() => d.close());
   const listening = once(d.server, 'listening');
   d.server.listen(0, '127.0.0.1');
@@ -119,19 +119,208 @@ test('HTTP API: live state is immutable, disk fallback, storage, tail, switch, l
   await assert.rejects(fetch(d.url + '/api/health'));
 });
 
+test('state serves stale storage until one deferred refresh; explicit storage supersedes queued work', async t => {
+  const root = temp(t);
+  let scans = 0;
+  const queued = [];
+  const flush = async () => {
+    while (queued.length) queued.shift()();
+    await new Promise(r => setImmediate(r));
+  };
+  const d = await start(t, {
+    initialRoot: root, allowIdleExit: false, loadState: () => ({ tasks: {} }),
+    defer: fn => queued.push(fn),
+    getStorageReport: () => ({ combined_bytes: ++scans })
+  });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const stateBytes = async () => (await json(d.url, '/api/state')).storage.combined_bytes;
+  assert.equal(await stateBytes(), 1);
+  t.mock.timers.tick(59_999);
+  assert.equal(await stateBytes(), 1);
+  t.mock.timers.tick(1);
+  assert.equal(scans, 1);
+  assert.equal(await stateBytes(), 1);
+  assert.equal(await stateBytes(), 1);
+  assert.equal(scans, 1, 'both HTTP responses completed while refresh was still queued');
+  await flush();
+  assert.equal(scans, 2);
+  assert.equal(await stateBytes(), 2);
+  assert.deepEqual(await json(d.url, '/api/storage'), { combined_bytes: 3 });
+  t.mock.timers.tick(60_000);
+  assert.equal(await stateBytes(), 3);
+  assert.deepEqual(await json(d.url, '/api/storage'), { combined_bytes: 4 });
+  await flush();
+  assert.equal(await stateBytes(), 4);
+  assert.equal(scans, 4);
+});
+
+test('async storage retries failed scans and a late refresh cannot replace newer data', async t => {
+  const root = temp(t);
+  let scans = 0;
+  const late = Promise.withResolvers();
+  const queued = [];
+  const flush = async () => {
+    while (queued.length) queued.shift()();
+    await new Promise(r => setImmediate(r));
+  };
+  const d = await start(t, {
+    initialRoot: root, allowIdleExit: false, loadState: () => ({ tasks: {} }),
+    defer: fn => queued.push(fn),
+    getStorageReport: async () => {
+      scans++;
+      if ([1, 3, 6].includes(scans)) throw new Error('scan unavailable');
+      if (scans === 4) return late.promise;
+      return { combined_bytes: scans };
+    }
+  });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const stateBytes = async () => (await json(d.url, '/api/state')).storage.combined_bytes;
+  assert.equal((await fetch(d.url + '/api/state')).status, 500);
+  assert.equal(await stateBytes(), 2);
+  t.mock.timers.tick(60_000);
+  assert.equal(await stateBytes(), 2);
+  await flush(); // rejected background scan
+  assert.equal(await stateBytes(), 2);
+  await flush(); // retry remains pending
+  assert.equal(scans, 4);
+  assert.equal(await stateBytes(), 2);
+  assert.deepEqual(await json(d.url, '/api/storage'), { combined_bytes: 5 });
+  late.resolve({ combined_bytes: 4 });
+  await new Promise(r => setImmediate(r));
+  assert.equal(await stateBytes(), 5);
+  assert.equal((await fetch(d.url + '/api/storage')).status, 500);
+  assert.equal(await stateBytes(), 5);
+});
+
+test('known projects tolerate missing or corrupt stores and deduplicate normalized roots before capping', t => {
+  const base = temp(t);
+  const projectsFile = path.join(base, 'projects.json');
+  const load = () => loadKnownProjects({ projectsFile });
+  assert.deepEqual(load(), []);
+  assert.equal(fs.existsSync(projectsFile), false);
+  for (const data of ['[', 'null', '{}', '"wrong"']) {
+    fs.writeFileSync(projectsFile, data);
+    assert.deepEqual(load(), []);
+  }
+  const roots = Array.from({ length: 70 }, (_, i) => path.join(base, String(i)));
+  const values = [...roots, null, 3, {}, '', '   ', 'bad\0root', roots[69] + path.sep + '.'];
+  if (process.platform === 'win32') values.unshift(roots[69].toUpperCase());
+  fs.writeFileSync(projectsFile, JSON.stringify(values));
+  assert.deepEqual(load(), roots.slice(-64));
+});
+
+test('dashboard remembers new roots across restarts without rewriting the file on every poll', async t => {
+  const base = temp(t);
+  const projectsFile = path.join(base, 'config', 'projects.json');
+  const initialRoot = path.join(base, 'initial'), active = path.join(base, 'active');
+  const slot = path.join(base, 'slot'), query = path.join(base, 'query');
+  fs.mkdirSync(path.join(query, '.codex-swarm'), { recursive: true });
+  const options = { initialRoot, projectsFile, persistProjects: true, loadState: () => ({ tasks: {} }) };
+  const d = await start(t, { ...options, getGlobalSlotStatus: () => ({ holders: [{ repo_root: slot }] }) });
+  assert.deepEqual(loadKnownProjects({ projectsFile }), [initialRoot]);
+  await json(d.url, '/api/switch-root', post({ root: active }));
+  await json(d.url, '/api/state?root=' + encodeURIComponent(query));
+  const expected = [initialRoot, active, slot, query];
+  assert.deepEqual(loadKnownProjects({ projectsFile }), expected);
+  const renames = t.mock.method(fs, 'renameSync');
+  await json(d.url, '/api/projects');
+  d.setActiveRoot(active + path.sep);
+  assert.equal(renames.mock.callCount(), 0);
+  await d.close();
+  const next = await start(t, options);
+  const { projects } = await json(next.url, '/api/projects');
+  assert.deepEqual(new Set(projects.map(p => p.root)), new Set(expected));
+  assert.equal(next.getActiveRoot(), initialRoot);
+  assert.deepEqual(fs.readdirSync(path.dirname(projectsFile)), ['projects.json']);
+});
+
+test('default project store repairs corrupt data; disabling persistence skips both reads and writes', async t => {
+  const base = temp(t);
+  t.mock.method(os, 'homedir', () => base);
+  const projectsFile = path.join(base, '.gemini', 'config', 'codex-swarm-projects.json');
+  fs.mkdirSync(path.dirname(projectsFile), { recursive: true });
+  fs.writeFileSync(projectsFile, '[corrupt');
+  const initialRoot = path.join(base, 'first');
+  await start(t, { initialRoot, persistProjects: true });
+  assert.deepEqual(loadKnownProjects(), [initialRoot]);
+  const other = path.join(base, 'other');
+  const isolated = await start(t, { initialRoot: other, projectsFile, persistProjects: false });
+  const { projects } = await json(isolated.url, '/api/projects');
+  assert.deepEqual(projects.map(p => p.root), [other]);
+  isolated.setActiveRoot(path.join(base, 'extra'));
+  assert.deepEqual(loadKnownProjects(), [initialRoot]);
+});
+
+test('failed atomic replacement leaves the previous project list intact and switching still works', t => {
+  const base = temp(t), projectsFile = path.join(base, 'projects.json');
+  const initialRoot = path.join(base, 'a'), next = path.join(base, 'b');
+  const d = createDashboardServer({ initialRoot, projectsFile });
+  t.mock.method(fs, 'renameSync', () => { throw new Error('busy'); });
+  d.setActiveRoot(next);
+  assert.equal(d.getActiveRoot(), next);
+  assert.deepEqual(loadKnownProjects({ projectsFile }), [initialRoot]);
+  assert.deepEqual(fs.readdirSync(base), ['projects.json']);
+});
+
+test('project counts skip rollout discovery and retain initial and active roots under eviction', async t => {
+  const root = temp(t), active = path.join(root, 'active');
+  const projectsFile = path.join(root, 'projects.json');
+  const holders = Array.from({ length: 70 }, (_, i) => ({ repo_root: path.join(root, String(i)) }));
+  const d = await start(t, {
+    initialRoot: root, codexSessionsDir: root, projectsFile, persistProjects: true,
+    getLiveState: () => ({ repo_name: 'live', tasks: { a: { status: 'running', thread_id: 'live-1234' } } }),
+    loadState: () => ({ tasks: { b: { status: 'verifying', thread_id: 'disk-1234' }, c: { status: 'done' } } }),
+    getGlobalSlotStatus: () => ({ holders })
+  });
+  d.setActiveRoot(active);
+  const scans = t.mock.method(fs, 'readdirSync');
+  const { projects } = await json(d.url, '/api/projects');
+  assert.equal(scans.mock.callCount(), 0);
+  assert.equal(projects.length, 64);
+  const stored = JSON.parse(fs.readFileSync(projectsFile, 'utf8'));
+  assert.equal(stored.length, 64);
+  assert.deepEqual(new Set(stored), new Set(projects.map(p => p.root)));
+  const live = projects.find(p => p.root === root);
+  assert.deepEqual([live.name, live.running, live.total], ['live', 1, 1]);
+  const disk = projects.find(p => p.root === active);
+  assert.deepEqual([disk.running, disk.total], [1, 2]);
+  assert.ok(projects.some(p => p.root === holders.at(-1).repo_root));
+});
+
+test('standalone idle exit defaults to 30 minutes and honors idleMs without closing on active work', async t => {
+  const root = temp(t);
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
+  for (const idleMs of [undefined, 250]) {
+    const timeout = idleMs ?? 30 * 60 * 1000;
+    let status = 'done';
+    const d = await start(t, {
+      initialRoot: root, idleMs, loadState: () => ({ tasks: { worker: { status } } })
+    });
+    t.mock.timers.tick(timeout - 1);
+    assert.equal(d.server.listening, true);
+    status = 'running';
+    t.mock.timers.tick(1);
+    assert.equal(d.server.listening, true);
+    status = 'done';
+    t.mock.timers.tick(Math.min(timeout, 10 * 60 * 1000));
+    assert.equal(d.server.listening, false);
+    await d.close();
+  }
+});
+
 test('guard owns an ephemeral loopback port, release is idempotent; listen conflict rejects cleanly', async t => {
   const root = temp(t);
-  const g = await startDashboardGuard({ root, port: 0, loadState: () => ({ tasks: {} }) });
+  const g = await startDashboardGuard({ root, port: 0, persistProjects: false, loadState: () => ({ tasks: {} }) });
   t.after(() => g.release({ handoff: false }));
   assert.equal(g.mode, 'in-process');
   const port = Number(new URL(g.url).port);
   assert.ok(port > 0);
   assert.deepEqual(await json(g.url, '/api/health'), { ok: true, pid: process.pid, root, mode: 'in-process' });
   assert.equal(await json(g.url, '/api/storage'), null);
-  await assert.rejects(runServeCommand({ initialRoot: root, port }), { code: 'EADDRINUSE' });
+  await assert.rejects(runServeCommand({ initialRoot: root, port, persistProjects: false }), { code: 'EADDRINUSE' });
   await Promise.all([g.release({ handoff: false }), g.release({ handoff: false })]);
   await assert.rejects(fetch(g.url));
-  const replacement = await runServeCommand({ initialRoot: root, port });
+  const replacement = await runServeCommand({ initialRoot: root, port, persistProjects: false });
   await replacement.close();
 });
 
@@ -139,7 +328,7 @@ test('external guard switches root and takes over after its heartbeat detects a 
   const root = temp(t);
   const external = await start(t, { initialRoot: path.join(root, 'old') });
   const port = external.server.address().port;
-  const g = await startDashboardGuard({ root, port, getLiveState: () => ({ wave: 8 }) });
+  const g = await startDashboardGuard({ root, port, persistProjects: false, getLiveState: () => ({ wave: 8 }) });
   t.after(() => g.release({ handoff: false }));
   assert.equal(g.mode, 'external');
   assert.equal(external.getActiveRoot(), root);
@@ -158,10 +347,10 @@ test('handoff serves the same URL in a separate process and exits on shutdown', 
     import { runServeCommand } from ${module};
     const [cmd, rootFlag, initialRoot, portFlag, port] = process.argv.slice(2);
     if (cmd !== 'serve' || rootFlag !== '--root' || portFlag !== '--port') throw Error('bad CLI args');
-    const d = await runServeCommand({ initialRoot, port, loadState: () => ({ wave: 7 }) });
+    const d = await runServeCommand({ initialRoot, port, persistProjects: false, loadState: () => ({ wave: 7 }) });
     setTimeout(() => d.close(), 15000).unref();
   `);
-  const g = await startDashboardGuard({ root, scriptPath, port: 0 });
+  const g = await startDashboardGuard({ root, scriptPath, port: 0, persistProjects: false });
   t.after(() => g.release({ handoff: false }));
   await g.release();
   const health = await json(g.url, '/api/health');
@@ -337,6 +526,21 @@ test('scope violations take priority, while offline dependencies and committed t
   assert.equal(view.fields('unknown').notice.hidden, true);
 });
 
+test('a disconnected resume never describes a previous commit as a test-only failure', async () => {
+  const resumed = { status: 'failed', scope_ok: true, commit_sha: 'old1234', rework_rounds: 1 };
+  const view = await viewTasks({ tasks: {
+    interrupted: { ...resumed, network_disconnected: true },
+    writer: { ...resumed, test_verification: { status: 'NETWORK_DISCONNECTED' } },
+    audit: { status: 'failed', test_verification: { status: 'AUDIT_FAILED', reason: 'network_disconnected' } }
+  } });
+  for (const id of ['interrupted', 'writer', 'audit']) {
+    const notice = view.fields(id).notice;
+    assert.equal(notice.hidden, false);
+    assert.match(notice.textContent, /网络连接中断/);
+    assert.doesNotMatch(notice.textContent, /仅测试失败|代码已提交|old1234/);
+  }
+});
+
 test('wave filters scope all five metrics and preserve open cards across clicks and polls', async () => {
   const state = { wave: 2, tasks: {
     audit: { wave: '2', status: 'completed', report_path: 'reports/audit.md', usage: { input_tokens: 60 } },
@@ -383,6 +587,48 @@ test('wave filters scope all five metrics and preserve open cards across clicks 
   await view.poll();
   assert.equal(waves.hidden, true);
   assert.deepEqual(ids(), ['newest']);
+});
+
+const tokenLine = input_tokens => line('event_msg', {
+  payload: { type: 'token_count', info: { total_token_usage: { input_tokens } } }
+}) + '\n';
+
+test('rollout usage cache respects size, mtime, tail limit and caller mutations', t => {
+  const root = temp(t), tid = 'usage-1234', opts = { codexSessionsDir: root };
+  const file = path.join(root, tid + '.jsonl');
+  fs.writeFileSync(file, tokenLine(10));
+  fs.utimesSync(file, 1000, 1000);
+  const reads = t.mock.method(fs, 'readSync');
+  readLiveRolloutUsage(tid, opts).input_tokens = 99;
+  assert.equal(readLiveRolloutUsage(tid, opts).input_tokens, 10);
+  assert.equal(reads.mock.callCount(), 1);
+  fs.writeFileSync(file, tokenLine(20));
+  fs.utimesSync(file, 2000, 2000);
+  assert.equal(readLiveRolloutUsage(tid, opts).input_tokens, 20);
+  fs.appendFileSync(file, tokenLine(30));
+  fs.utimesSync(file, 2000, 2000);
+  assert.equal(readLiveRolloutUsage(tid, opts).input_tokens, 30);
+  assert.equal(reads.mock.callCount(), 3);
+  const tiny = { ...opts, maxTailBytes: 8 };
+  assert.equal(readLiveRolloutUsage(tid, tiny), null);
+  assert.equal(readLiveRolloutUsage(tid, tiny), null);
+  assert.equal(reads.mock.callCount(), 4);
+});
+
+test('missing rollout skips repeated walks and becomes visible after negative cache expiry', t => {
+  const root = temp(t), tid = 'missing-1234', opts = { codexSessionsDir: root };
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const scans = t.mock.method(fs, 'readdirSync');
+  assert.equal(readLiveRolloutUsage(tid, opts), null);
+  const first = scans.mock.callCount();
+  assert.ok(first > 0);
+  fs.writeFileSync(path.join(root, tid + '.jsonl'), tokenLine(42));
+  t.mock.timers.tick(4500);
+  assert.equal(readLiveRolloutUsage(tid, opts), null);
+  assert.equal(scans.mock.callCount(), first);
+  t.mock.timers.tick(500);
+  assert.equal(readLiveRolloutUsage(tid, opts).input_tokens, 42);
+  assert.ok(scans.mock.callCount() > first);
 });
 
 test('readLiveRolloutUsage reads latest token_count from rollout tail and enriches running tasks', async t => {
