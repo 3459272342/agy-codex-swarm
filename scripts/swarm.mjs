@@ -34,6 +34,30 @@ function defaultTimeoutSec(effort) {
   return ['high', 'xhigh', 'ultra', 'max'].includes(effort) ? 1800 : DEFAULT_TIMEOUT_SEC;
 }
 
+export function resolveTaskTimeoutSec({ taskTimeoutSec, manifestTimeoutSec, effort, strictTimeout = false }) {
+  const task = Number(taskTimeoutSec), manifest = Number(manifestTimeoutSec);
+  if (Number.isFinite(task) && task > 0) return task;
+  const fallback = defaultTimeoutSec(effort);
+  if (!Number.isFinite(manifest) || manifest <= 0) return fallback;
+  return strictTimeout ? manifest : Math.max(manifest, fallback);
+}
+
+function watchdogSeconds(override, value, fallback) {
+  for (const candidate of [override, value]) {
+    if (typeof candidate !== 'number' && !(typeof candidate === 'string' && candidate.trim())) continue;
+    const seconds = Number(candidate);
+    if (Number.isFinite(seconds) && seconds >= 0) return seconds;
+  }
+  return fallback;
+}
+
+function watchdogSettings(task, defaults = {}) {
+  return {
+    idle_timeout_sec: watchdogSeconds(process.env.SWARM_IDLE_TIMEOUT_SEC, task.idle_timeout_sec ?? defaults.idle_timeout_sec, 420),
+    timeout_grace_sec: watchdogSeconds(process.env.SWARM_TIMEOUT_GRACE_SEC, task.timeout_grace_sec ?? defaults.timeout_grace_sec, 180)
+  };
+}
+
 function networkFailSeconds(value) {
   const seconds = Number(process.env.SWARM_NETWORK_FAIL_SEC || (value ?? DEFAULT_NETWORK_FAIL_SEC));
   return Number.isFinite(seconds) && seconds >= 0 ? seconds : DEFAULT_NETWORK_FAIL_SEC;
@@ -634,9 +658,55 @@ function networkWatch(seconds, disconnect) {
   return { observe, reset };
 }
 
-function spawnCodex({ cwd, args, promptText, jsonlPath, env, tmpDir, timeoutSec, networkFailSec, onEvent }) {
+// Reuse the verifier's shell parsing, but never treat these extra runners as
+// evidence that tests passed. Match executables, not mentions in arguments.
+const BUILD_RUNNERS = [
+  /go(?:\.exe)?(?:\s+-C(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+))?\s+build/.source,
+  /cargo(?:\.exe)?(?:\s+(?:--locked|--offline|--frozen|\+\S+))*\s+(?:build|b|rustc)/.source,
+  /(?:p?npm|yarn|bun)(?:\.cmd)?(?:\s+(?:--prefix|--dir|-C|--cwd|--filter|--workspace)(?:=|\s+)\S+)*\s+(?:run\s+)?build(?::[\w.-]+)?/.source,
+  /(?:vite|next|ng)(?:\.cmd)?\s+build|cmake(?:\.exe)?\s+--build|dotnet(?:\.exe)?\s+build/.source,
+  /(?:tsc|webpack|esbuild|mvnw?|gradlew?|make|ninja|msbuild|gcc|g\+\+|clang(?:\+\+)?|rustc)(?:\.exe|\.cmd|\.bat)?(?!\s+(?:--version|--help|-v|-h)(?:\s|$))/.source
+];
+const BUILD_COMMAND = new RegExp(
+  /^(?:\w+=\S+\s+)*(?:(?:npx|pnpm\s+exec|yarn\s+exec|bunx)\s+)?(?:[^\s]*[\\/])?/.source
+  + '(?:' + BUILD_RUNNERS.join('|') + ')' + /(?:\s|$)/.source, 'i');
+
+export function isActiveBuildOrTestCommand(cmd, testPattern) {
+  if (typeof cmd !== 'string' || !cmd.trim()) return false;
+  const customTest = testPattern ? new RegExp(testPattern, 'i') : null;
+  return classifyCommand(cmd, customTest) === 'test' || classifyCommand(cmd, BUILD_COMMAND) === 'test';
+}
+
+function hasCancelFile(file) {
+  return file && fs.lstatSync(path.dirname(file), { throwIfNoEntry: false })?.isDirectory()
+    && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile();
+}
+
+function clearCancelFile(file) {
+  if (!hasCancelFile(file)) return;
+  try { fs.unlinkSync(file); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+}
+
+function workerOptions(swarmDir, rec, updater) {
+  const validId = typeof rec.id === 'string' && /^[A-Za-z0-9_.-]{1,80}$/.test(rec.id) && rec.id !== '.' && rec.id !== '..';
+  return {
+    timeoutSec: rec.timeout_sec, networkFailSec: rec.network_fail_sec,
+    idleTimeoutSec: rec.idle_timeout_sec, timeoutGraceSec: rec.timeout_grace_sec,
+    testPattern: rec.test_pattern,
+    cancelFile: validId ? path.join(swarmDir, 'cancel', rec.id) : undefined,
+    onEvent: updater.onEvent,
+    onGrace(cmd) {
+      rec.last_action = '构建/测试仍在运行，进入 ' + rec.timeout_grace_sec + 's 宽限期: ' + cmd.slice(0, 64);
+      updater.flush(true);
+    }
+  };
+}
+
+function spawnCodex({ cwd, args, promptText, jsonlPath, env, tmpDir, timeoutSec, networkFailSec,
+  idleTimeoutSec, timeoutGraceSec, testPattern, cancelFile, onEvent, onGrace }) {
   return new Promise((resolve) => {
     const { bin } = resolveCodexBin();
+    clearCancelFile(cancelFile);
     const child = spawn(bin, args, {
       cwd,
       shell: needsShell(bin),
@@ -649,24 +719,64 @@ function spawnCodex({ cwd, args, promptText, jsonlPath, env, tmpDir, timeoutSec,
     // Reusing a task ID can also reuse a resume round's log path.
     const logStream = fs.createWriteStream(jsonlPath, { flags: 'w' });
     const network = networkWatch(networkFailSec, reason => stop(125, reason));
+    const inFlight = [];
+    const activeBuild = () => inFlight.find(entry => entry.active)?.command;
+    let lastEventAt = Date.now();
     const preview = livePreview(line => {
       const ev = parseLiveEvent(line);
       if (!ev) return;
+      lastEventAt = Date.now();
+      const { phase, command } = extractCommandInfo(ev);
+      const id = ev.item?.id ?? ev.call_id;
+      if (phase === 'start') {
+        inFlight.push({ id, command, active: isActiveBuildOrTestCommand(command, testPattern) });
+      } else if (phase === 'end' || (ev.type === 'item.completed' && id != null)) {
+        const index = id == null ? 0 : inFlight.findIndex(entry => entry.id === id);
+        if (index >= 0) inFlight.splice(index, 1);
+      }
       onEvent(ev);
       if (!stopCode) network.observe(ev);
     });
     const stderr = new StringDecoder('utf8');
     let stderrTail = '', logError = '';
-    let stopCode, disconnectedReason, closed = false, deadline;
-    const timer = timeoutSec > 0 ? setTimeout(() => stop(124), timeoutSec * 1000) : null;
-    timer?.unref();
+    let stopCode, stopReason, activeAtTimeout, closed = false, deadline, graceGranted = false;
+    const idleMs = idleTimeoutSec * 1000;
+    let idleTimer = idleMs > 0 ? setTimeout(checkIdle, idleMs).unref() : null;
+    let timer = timeoutSec > 0 ? setTimeout(checkTimeout, timeoutSec * 1000).unref() : null;
+    const cancelTimer = cancelFile && setInterval(() => {
+      if (hasCancelFile(cancelFile)) stop(130, 'cancelled_by_user');
+    }, 1000).unref();
+
+    function checkIdle() {
+      const remaining = idleMs - (Date.now() - lastEventAt);
+      if (remaining <= 0 && !activeBuild()) return stop(126, 'idle_no_events');
+      idleTimer = setTimeout(checkIdle, remaining > 0 ? remaining : Math.min(30000, idleMs)).unref();
+    }
+
+    function checkTimeout() {
+      const active = activeBuild();
+      if (active && !graceGranted && timeoutGraceSec > 0) {
+        graceGranted = true;
+        timer = setTimeout(checkTimeout, timeoutGraceSec * 1000).unref();
+        onGrace?.(active);
+        return;
+      }
+      activeAtTimeout = active;
+      stop(124);
+    }
+
+    function clearWatchers() {
+      clearTimeout(timer);
+      clearTimeout(idleTimer);
+      clearInterval(cancelTimer);
+      network.reset();
+    }
 
     function stop(code, reason) {
       if (stopCode) return;
       stopCode = code;
-      disconnectedReason = reason;
-      clearTimeout(timer);
-      network.reset();
+      stopReason = reason;
+      clearWatchers();
       if (closed) return;
       deadline = setTimeout(() => {
         child.stdin.destroy();
@@ -698,17 +808,22 @@ function spawnCodex({ cwd, args, promptText, jsonlPath, env, tmpDir, timeoutSec,
       if (closed) return;
       closed = true;
       activeWorkers.delete(child);
-      clearTimeout(timer);
       clearTimeout(deadline);
       preview();
-      network.reset();
+      clearWatchers();
+      clearCancelFile(cancelFile);
       stderrTail += stderr.end();
       // Verification immediately reads this file, including the final turn.completed.
       const done = () => resolve({
         exit_code: stopCode ?? (logError ? 1 : code ?? 1),
         timed_out: stopCode === 124,
+        timed_out_during_build_or_test: Boolean(activeAtTimeout),
+        active_command_at_timeout: activeAtTimeout,
+        stalled: stopCode === 126,
+        stall_reason: stopCode === 126 ? stopReason : undefined,
+        cancelled: stopCode === 130,
         network_disconnected: stopCode === 125,
-        disconnected_reason: disconnectedReason,
+        disconnected_reason: stopCode === 125 ? stopReason : undefined,
         stderr_tail: [stderrTail.trim(), logError].filter(Boolean).join('\n')
       });
       if (logStream.closed) done();
@@ -1038,14 +1153,17 @@ export function taskEnvironment(tmpDir, mode, {
   return env;
 }
 
-async function verifyWriteTask(root, state, rec, trace, env) {
-  if (rec.timed_out) return { status: 'TIMEOUT', reason: `exceeded ${rec.timeout_sec}s` };
+async function verifyWriteTask(root, state, rec, trace, env, handoff) {
+  if (rec.cancelled) return { status: 'CANCELLED' };
+  if (rec.stalled) return { status: 'STALLED', reason: rec.stall_reason };
+  if (rec.timed_out && !handoff) return { status: 'TIMEOUT', reason: `exceeded ${rec.timeout_sec}s` };
   if (rec.network_disconnected) return { status: 'NETWORK_DISCONNECTED', reason: rec.disconnected_reason };
   if (!rec.scope_ok) return { status: 'SCOPE_VIOLATION', violations: rec.scope_violations };
-  if (rec.verify_mode !== 'always_host' && trace.verified) {
+  if (!handoff && rec.verify_mode !== 'always_host' && trace.verified) {
     return { status: 'TEST_VERIFIED', cmd: trace.last_pass_cmd };
   }
-  rec.last_action = rec.verify_mode === 'always_host'
+  rec.last_action = handoff ? '构建/测试超时，正在宿主接管验证'
+    : rec.verify_mode === 'always_host'
     ? '正在宿主补跑目标测试'
     : `未命中有效测试痕迹(${trace.reason})，正在补跑测试`;
   saveState(root, state);
@@ -1059,10 +1177,35 @@ async function verifyWriteTask(root, state, rec, trace, env) {
       timeoutSec: rec.test_timeout_sec ?? DEFAULT_TEST_TIMEOUT_SEC,
       env, killProcessTree
     });
-    return { ...result, reason: trace.reason, error_tail: result.tail };
+    return { ...result, reason: handoff ? 'timeout_during_build_or_test' : trace.reason, error_tail: result.tail };
   } finally {
     slot?.release();
   }
+}
+
+async function verifyAndSnapshot(root, state, rec, trace, env, runRes, snapshotId) {
+  const { dirtyFiles, allChangedFiles } = collectPendingFiles(rec.worktree, rec.base_branch);
+  const scope = checkScope(allChangedFiles, rec.allowed_paths, rec.forbidden_paths);
+  rec.scope_ok = scope.scope_ok;
+  rec.scope_violations = scope.scope_violations;
+  const interrupted = rec.stalled || rec.network_disconnected || rec.cancelled;
+  const handoff = rec.timed_out && !interrupted && scope.scope_ok && runRes.timed_out_during_build_or_test
+    && rec.test_cmds.length > 0 && dirtyFiles.length > 0;
+  const testVerification = await verifyWriteTask(root, state, rec, trace, env, handoff);
+  const recovered = handoff && testVerification.status === 'FALLBACK_PASS';
+  let commitInfo = { committed: false, commit_sha: null };
+  if (scope.scope_ok && !interrupted && (!rec.timed_out || recovered)) {
+    commitInfo = autoCommitWorktree(rec.worktree, snapshotId, dirtyFiles);
+  }
+  if (recovered) {
+    rec.timeout_handoff = true;
+    rec.resumable = false;
+    testVerification.timeout_handoff = true;
+    testVerification.active_command_at_timeout = runRes.active_command_at_timeout;
+  }
+  const passed = recovered || (!rec.timed_out && !interrupted && scope.scope_ok && runRes.exit_code === 0
+    && ['TEST_VERIFIED', 'FALLBACK_PASS', 'NO_TEST_CMD'].includes(testVerification.status));
+  return { scope, testVerification, commitInfo, passed };
 }
 
 export function windowsSandboxRuntimeNote(platform = process.platform) {
@@ -1074,8 +1217,10 @@ export function windowsSandboxRuntimeNote(platform = process.platform) {
     + 'Run node --test --test-isolation=none on the first try inside the Windows sandbox to avoid spawn EPERM.\n';
 }
 
-function readonlyRuntimeNote() {
+function readonlyRuntimeNote(rec) {
+  const timeoutSec = rec?.timeout_sec ?? defaultTimeoutSec(rec?.effort);
   return '\n\n[Swarm Runtime Note] Read-only audit mode. Do not modify repository files. Return a structured, evidence-backed final report.\n'
+    + `Soft wall-clock budget: ~${Math.max(1, Math.round(timeoutSec / 60))} min. Wrap up before ~80% of the budget.\n`
     + windowsSandboxRuntimeNote();
 }
 
@@ -1125,27 +1270,67 @@ function readWriteReport(lastMsgPath) {
   return { worker_summary: text.slice(0, 600), out_of_scope_risks: extractOutOfScopeRisks(text) };
 }
 
-function readAuditReport(reportPath, runRes) {
+function lastAgentMessage(jsonlPath) {
+  if (!isFile(jsonlPath)) return;
+  let summary;
+  const preview = livePreview(line => {
+    const ev = parseLiveEvent(line);
+    const item = ev?.item ?? ev;
+    if (item?.type !== 'agent_message') return;
+    let text = item.text ?? item.message ?? item.content;
+    if (Array.isArray(text)) text = text.map(part => part?.text ?? part).join(' ');
+    if (typeof text === 'string' && text.trim()) summary = text.trim().slice(0, 4000);
+  });
+  const fd = fs.openSync(jsonlPath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(65536);
+    let size;
+    while ((size = fs.readSync(fd, buf))) preview(buf.subarray(0, size));
+    preview();
+  } finally {
+    fs.closeSync(fd);
+  }
+  return summary;
+}
+
+function readAuditReport(reportPath, runRes, jsonlPath) {
   const reportText = isFile(reportPath) ? fs.readFileSync(reportPath, 'utf8') : '';
+  if (runRes.cancelled || runRes.stalled || runRes.timed_out) {
+    const status = runRes.cancelled ? 'CANCELLED' : runRes.stalled ? 'STALLED' : 'TIMEOUT';
+    const tv = { status, report_path: reportPath };
+    if (!runRes.cancelled && !reportText.trim()) tv.partial_summary = lastAgentMessage(jsonlPath);
+    return { ok: false, reportText, tv };
+  }
   if (runRes.network_disconnected) {
     return { ok: false, reportText, tv: { status: 'AUDIT_FAILED', reason: 'network_disconnected', report_path: reportPath } };
   }
-  const ok = !runRes.timed_out && runRes.exit_code === 0 && reportText.trim().length > 0;
-  const status = ok ? 'REPORT_READY' : (runRes.timed_out ? 'TIMEOUT' : 'AUDIT_FAILED');
+  const ok = runRes.exit_code === 0 && reportText.trim().length > 0;
+  const status = ok ? 'REPORT_READY' : 'AUDIT_FAILED';
   return { ok, reportText, tv: { status, report_path: reportPath } };
 }
 
 function interruptionState(result = {}) {
   return {
     timed_out: Boolean(result.timed_out),
+    timed_out_during_build_or_test: Boolean(result.timed_out_during_build_or_test),
+    active_command_at_timeout: result.active_command_at_timeout,
+    timeout_handoff: Boolean(result.timeout_handoff),
+    stalled: Boolean(result.stalled),
+    stall_reason: result.stall_reason,
+    stall_hint: result.stalled ? '检测到会话静默卡死（STALLED），建议新开线程重跑，不要继续 resume 原线程' : undefined,
+    cancelled: Boolean(result.cancelled),
+    resumable: result.stalled || result.timeout_handoff ? false : result.cancelled ? true : undefined,
+    partial_summary: result.partial_summary,
     network_disconnected: Boolean(result.network_disconnected),
     disconnected_reason: result.disconnected_reason
   };
 }
 
 function runSummary(rec, runRes) {
-  const summary = { thread_id: rec.thread_id, codex_exit: runRes.exit_code, ...interruptionState(runRes) };
-  if (rec.thread_id && (rec.timed_out || rec.network_disconnected)) {
+  const summary = {
+    thread_id: rec.thread_id, codex_exit: runRes.exit_code, status: rec.status, ...interruptionState(rec)
+  };
+  if (summary.resumable !== false && rec.thread_id && (rec.cancelled || rec.timed_out || rec.network_disconnected)) {
     summary.resumable = true;
     summary.resume_hint = `resume --task ${rec.id} --prompt-file <path>${rec.rework_rounds >= 2 ? ' --force' : ''}`;
   }
@@ -1172,7 +1357,10 @@ async function executeTask(root, swarmDir, baseBranch, task, state, defaults = {
     addDirs.push(env.GOCACHE);
   }
   const networkAccess = task.network_access ?? defaults.network_access ?? false;
-  const timeoutSec = Number(task.timeout_sec ?? defaults.timeout_sec ?? defaultTimeoutSec(task.effort));
+  const timeoutSec = resolveTaskTimeoutSec({
+    taskTimeoutSec: task.timeout_sec, manifestTimeoutSec: defaults.timeout_sec, effort: task.effort,
+    strictTimeout: task.strict_timeout ?? defaults.strict_timeout
+  });
   const testTimeoutSec = Number(task.test_timeout_sec ?? defaults.test_timeout_sec ?? DEFAULT_TEST_TIMEOUT_SEC);
   const verifyMode = task.verify_mode || defaults.verify_mode || 'trace_or_fallback';
 
@@ -1199,6 +1387,7 @@ async function executeTask(root, swarmDir, baseBranch, task, state, defaults = {
     add_dirs: addDirs,
     network_access: Boolean(networkAccess),
     network_fail_sec: networkFailSeconds(task.network_fail_sec ?? defaults.network_fail_sec),
+    ...watchdogSettings(task, defaults),
     timeout_sec: timeoutSec,
     test_timeout_sec: testTimeoutSec,
     report_path: mode === 'readonly' ? lastMsgPath : null,
@@ -1239,7 +1428,7 @@ async function executeTask(root, swarmDir, baseBranch, task, state, defaults = {
       saveState(root, state);
     }
     const rawSpec = fs.readFileSync(path.resolve(root, task.spec), 'utf8');
-    const promptText = rawSpec + (mode === 'write' ? writeRuntimeNote(rec) : readonlyRuntimeNote());
+    const promptText = rawSpec + (mode === 'write' ? writeRuntimeNote(rec) : readonlyRuntimeNote(rec));
     const args = buildExecArgs({
       mode, model: rec.explicit_model, effort: rec.effort, networkAccess, addDirs, lastMsgPath, runtime: rec.runtime
     });
@@ -1251,9 +1440,7 @@ async function executeTask(root, swarmDir, baseBranch, task, state, defaults = {
       promptText,
       jsonlPath,
       env, tmpDir,
-      timeoutSec,
-      networkFailSec: rec.network_fail_sec,
-      onEvent: updater.onEvent
+      ...workerOptions(swarmDir, rec, updater)
     });
   } finally {
     slot.release();
@@ -1273,8 +1460,9 @@ async function executeTask(root, swarmDir, baseBranch, task, state, defaults = {
   rec.usage = trace.usage;
 
   if (mode === 'readonly') {
-    const { ok, reportText, tv } = readAuditReport(lastMsgPath, runRes);
+    const { ok, reportText, tv } = readAuditReport(lastMsgPath, runRes, jsonlPath);
     Object.assign(rec, {
+      partial_summary: tv.partial_summary,
       status: ok ? 'completed' : 'failed',
       phase: 'done',
       progress: 100,
@@ -1298,25 +1486,11 @@ async function executeTask(root, swarmDir, baseBranch, task, state, defaults = {
     };
   }
 
-  // Write mode: 1) Scope check BEFORE commit
-  const { dirtyFiles, allChangedFiles } = collectPendingFiles(wtPath, baseBranch);
-  const scope = checkScope(allChangedFiles, rec.allowed_paths, rec.forbidden_paths);
-  rec.scope_ok = scope.scope_ok;
-  rec.scope_violations = scope.scope_violations;
-
-  // 2) Test verification
-  const testVerification = await verifyWriteTask(root, state, rec, trace, env);
-
-  // 3) Host-side commit ONLY when scope is clean (avoid committing forbidden/junk files!)
-  let commitInfo = { committed: false, commit_sha: null };
-  if (scope.scope_ok && !rec.timed_out && !rec.network_disconnected) {
-    commitInfo = autoCommitWorktree(wtPath, task.id, dirtyFiles);
-  }
+  const { scope, testVerification, commitInfo, passed } =
+    await verifyAndSnapshot(root, state, rec, trace, env, runRes, task.id);
 
   const diff = getDiffSummary(wtPath, baseBranch);
   const report = readWriteReport(lastMsgPath);
-  const passed = !runRes.timed_out && scope.scope_ok && runRes.exit_code === 0 &&
-    (testVerification.status === 'TEST_VERIFIED' || testVerification.status === 'FALLBACK_PASS' || testVerification.status === 'NO_TEST_CMD');
 
   Object.assign(rec, {
     status: passed ? 'completed' : 'failed',
@@ -1324,7 +1498,8 @@ async function executeTask(root, swarmDir, baseBranch, task, state, defaults = {
     progress: 100,
     finished_at: new Date().toISOString(),
     commit_sha: commitInfo.commit_sha,
-    last_action: testVerification.status === 'TEST_VERIFIED'
+    last_action: rec.timeout_handoff ? '超时后宿主接管测试通过，已提交快照 (FALLBACK_PASS)'
+      : testVerification.status === 'TEST_VERIFIED'
       ? '验痕通过，已宿主提交放行'
       : `完成 (${testVerification.status})`,
     test_verification: testVerification,
@@ -1404,6 +1579,9 @@ async function handleRun(flags) {
       add_dirs: manifest.add_dirs || [],
       network_access: manifest.network_access ?? false,
       network_fail_sec: manifest.network_fail_sec,
+      idle_timeout_sec: manifest.idle_timeout_sec,
+      timeout_grace_sec: manifest.timeout_grace_sec,
+      strict_timeout: manifest.strict_timeout,
       timeout_sec: manifest.timeout_sec,
       test_timeout_sec: manifest.test_timeout_sec ?? DEFAULT_TEST_TIMEOUT_SEC,
       verify_mode: manifest.verify_mode || 'trace_or_fallback',
@@ -1420,6 +1598,11 @@ async function handleResume(flags) {
   const swarmDir = ensureSwarmDir(root);
   const state = loadState(root);
   const rec = state.tasks[flags.task];
+  if (rec?.stalled) {
+    console.log(JSON.stringify({ error: 'STALLED', task: flags.task, ...runSummary(rec, { exit_code: 126 }),
+      storage: collectStorageReport(root, { state }) }));
+    return;
+  }
   if (!rec || !rec.thread_id) {
     console.error(JSON.stringify({ error: `Task or thread_id not found for ${flags.task}`, storage: collectStorageReport(root, { state }) }));
     process.exit(1);
@@ -1431,7 +1614,7 @@ async function handleResume(flags) {
 
   await withDashboard(root, state, flags, async dashboardUrl => {
     const promptText = fs.readFileSync(path.resolve(root, flags['prompt-file']), 'utf8')
-      + (rec.mode === 'readonly' ? readonlyRuntimeNote() : writeRuntimeNote(rec));
+      + (rec.mode === 'readonly' ? readonlyRuntimeNote(rec) : writeRuntimeNote(rec));
     const round = (rec.rework_rounds || 0) + 1;
     const jsonlPath = path.join(swarmDir, 'logs', `${flags.task}-r${round}.jsonl`);
     const lastMsgPath = rec.mode === 'readonly'
@@ -1446,6 +1629,7 @@ async function handleResume(flags) {
     rec.env = sanitizeCustomEnv(rec.env);
     rec.timeout_sec ??= defaultTimeoutSec(rec.effort);
     rec.network_fail_sec = networkFailSeconds(rec.network_fail_sec);
+    Object.assign(rec, watchdogSettings(rec));
     const env = taskEnvironment(tmpDir, rec.mode, {
       swarmDir, ...rec.resources, customEnv: rec.env, codexBin: resolveCodexBin().bin
     });
@@ -1471,6 +1655,7 @@ async function handleResume(flags) {
       progress: 30,
       rework_rounds: round,
       ...interruptionState(),
+      test_verification: null,
       last_action: `第 ${round} 轮定向返工中`,
       finished_at: null
     });
@@ -1493,9 +1678,7 @@ async function handleResume(flags) {
         promptText,
         jsonlPath,
         env, tmpDir,
-        timeoutSec: rec.timeout_sec,
-        networkFailSec: rec.network_fail_sec,
-        onEvent: updater.onEvent
+        ...workerOptions(swarmDir, rec, updater)
       });
     } finally {
       slot.release();
@@ -1511,8 +1694,9 @@ async function handleResume(flags) {
     updater.flush(true);
 
     if (rec.mode === 'readonly') {
-      const { ok, reportText, tv } = readAuditReport(lastMsgPath, runRes);
+      const { ok, reportText, tv } = readAuditReport(lastMsgPath, runRes, jsonlPath);
       Object.assign(rec, {
+        partial_summary: tv.partial_summary,
         status: ok ? 'completed' : 'failed',
         phase: 'done',
         progress: 100,
@@ -1529,21 +1713,10 @@ async function handleResume(flags) {
       return;
     }
 
-    const { dirtyFiles, allChangedFiles } = collectPendingFiles(rec.worktree, rec.base_branch);
-    const scope = checkScope(allChangedFiles, rec.allowed_paths, rec.forbidden_paths);
-    rec.scope_ok = scope.scope_ok;
-    rec.scope_violations = scope.scope_violations;
-
-    const testVerification = await verifyWriteTask(root, state, rec, trace, env);
-
-    let commitInfo = { committed: false, commit_sha: rec.commit_sha || null };
-    if (scope.scope_ok && !rec.timed_out && !rec.network_disconnected) {
-      commitInfo = autoCommitWorktree(rec.worktree, `${flags.task}-r${round}`, dirtyFiles);
-    }
+    const { scope, testVerification, commitInfo, passed } =
+      await verifyAndSnapshot(root, state, rec, trace, env, runRes, `${flags.task}-r${round}`);
     const diff = getDiffSummary(rec.worktree, rec.base_branch);
     const report = readWriteReport(lastMsgPath);
-    const passed = !runRes.timed_out && scope.scope_ok && runRes.exit_code === 0 &&
-      (testVerification.status === 'TEST_VERIFIED' || testVerification.status === 'FALLBACK_PASS' || testVerification.status === 'NO_TEST_CMD');
 
     Object.assign(rec, {
       status: passed ? 'completed' : 'failed',
@@ -1551,7 +1724,8 @@ async function handleResume(flags) {
       progress: 100,
       finished_at: new Date().toISOString(),
       commit_sha: commitInfo.commit_sha || rec.commit_sha,
-      last_action: `返工第 ${round} 轮完成 (${testVerification.status})`,
+      last_action: rec.timeout_handoff ? '超时后宿主接管测试通过，已提交快照 (FALLBACK_PASS)'
+        : `返工第 ${round} 轮完成 (${testVerification.status})`,
       test_verification: testVerification,
       diff_stat: diff.diff_stat,
       files_changed_count: diff.files_changed_count,

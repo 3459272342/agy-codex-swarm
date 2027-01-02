@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
+import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Script, runInNewContext } from 'node:vm';
 import {
@@ -117,6 +118,118 @@ test('HTTP API: live state is immutable, disk fallback, storage, tail, switch, l
   await closed;
   assert.equal(d.server.listening, false);
   await assert.rejects(fetch(d.url + '/api/health'));
+});
+
+test('diff is scoped to the requested project and caps injected UTF-8 by bytes', async t => {
+  const root = temp(t), other = temp(t);
+  const record = { mode: 'write', branch: 'swarm/worker' };
+  const calls = [];
+  let result = '+<example>';
+  const d = await start(t, { initialRoot: root, getLiveState: () => ({ tasks: { worker: record } }),
+    loadState: () => ({ tasks: {} }),
+    async getTaskDiff(...args) { calls.push(args); return result; } });
+  d.setActiveRoot(other);
+  const query = '/api/diff?task=worker&root=' + encodeURIComponent(root);
+  assert.deepEqual(await json(d.url, query), { ok: true, task: 'worker', diff: result, truncated: false });
+  assert.deepEqual(calls, [[root, 'worker', record]]);
+  assert.equal(calls[0][2], record);
+  result = { diff: 'x'.repeat(128 * 1024 - 1) + '界' };
+  const large = await json(d.url, query);
+  assert.equal(large.truncated, true);
+  assert.equal(Buffer.byteLength(large.diff), 128 * 1024 - 1);
+  assert.equal((await fetch(d.url + '/api/diff?task=worker')).status, 404);
+  assert.equal((await fetch(d.url + '/api/diff?task=constructor')).status, 404);
+  assert.equal(calls.length, 2);
+});
+
+test('default diff returns an empty result for missing worktrees and readonly tasks', async t => {
+  const root = temp(t);
+  const tasks = { missing: { mode: 'write', worktree: path.join(root, 'gone') },
+    audit: { mode: 'readonly', worktree: root } };
+  const d = await start(t, { initialRoot: root, getLiveState: () => ({ tasks }) });
+  for (const task of Object.keys(tasks)) {
+    assert.deepEqual(await json(d.url, '/api/diff?task=' + task), { ok: true, task, diff: '', truncated: false });
+  }
+});
+
+test('Git diff reads a worktree, falls back to refs and bounds actual Git output', async t => {
+  const root = temp(t), scratch = temp(t);
+  function git(args, input = '') {
+    const source = path.join(scratch, 'input'), result = path.join(scratch, 'output');
+    fs.writeFileSync(source, input);
+    const stdin = fs.openSync(source, 'r'), stdout = fs.openSync(result, 'w');
+    try { execFileSync('git', args, { cwd: root, windowsHide: true, stdio: [stdin, stdout, 'inherit'] }); }
+    finally { fs.closeSync(stdin); fs.closeSync(stdout); }
+    return fs.readFileSync(result, 'utf8').trim();
+  }
+  git(['init', '--quiet']);
+  // Tree refs let the fixture exercise Git without staging files or creating commits.
+  const tree = text => {
+    const blob = git(['hash-object', '-w', '--stdin'], text);
+    return git(['mktree'], '100644 blob ' + blob + '\tparser.js\n');
+  };
+  const base = 'refs/tags/baseline', branch = 'refs/tags/worker';
+  git(['update-ref', base, tree('before\n')]);
+  git(['update-ref', branch, tree('after\n')]);
+  const record = { mode: 'write', worktree: root, base_branch: base, branch };
+  const d = await start(t, { initialRoot: root, getLiveState: () => ({ tasks: { worker: record } }) });
+  const read = () => json(d.url, '/api/diff?task=worker');
+  const worktree = await read();
+  assert.match(worktree.diff, /-before/);
+  assert.doesNotMatch(worktree.diff, /\+after/);
+  record.worktree = path.join(root, 'removed');
+  const committed = await read();
+  assert.match(committed.diff, /-before\n\+after/);
+  assert.equal(committed.truncated, false);
+  git(['update-ref', branch, tree('a'.repeat(140000) + '\n')]);
+  const large = await read();
+  assert.equal(large.truncated, true);
+  assert.equal(Buffer.byteLength(large.diff), 128 * 1024);
+});
+
+test('diff and cancel reject invalid IDs, unknown projects and oversized bodies before hooks', async t => {
+  const root = temp(t), outside = temp(t);
+  fs.mkdirSync(path.join(outside, '.codex-swarm'));
+  const calls = [];
+  const d = await start(t, { initialRoot: root, getLiveState: () => ({ tasks: { worker: {} } }),
+    getTaskDiff: () => calls.push('diff'), cancelTask: async (...args) => { calls.push(args); } });
+  for (const [project, task] of [[outside, 'worker'], [root, '../x'], [root, '..'], [root, ''], [root, 'x'.repeat(81)]]) {
+    const query = new URLSearchParams({ root: project, task });
+    for (const res of [await fetch(d.url + '/api/diff?' + query),
+      await fetch(d.url + '/api/cancel', post({ root: project, task }))]) {
+      assert.equal(res.status, 400);
+      assert.ok((await res.json()).error);
+    }
+  }
+  for (const body of [{ task: 'worker' }, { root, task: 2 }, { root, task: 'worker', extra: 'x'.repeat(16384) }]) {
+    assert.equal((await fetch(d.url + '/api/cancel', post(body))).status, 400);
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await json(d.url, '/api/cancel', post({ root, task: 'worker' })),
+    { ok: true, task: 'worker', cancelled: true });
+  assert.deepEqual(calls, [[root, 'worker']]);
+  assert.equal(fs.existsSync(path.join(root, '.codex-swarm')), false);
+});
+
+test('cancel publishes a regular timestamp in the requested project and refuses junctions', async t => {
+  const root = temp(t), other = temp(t), swarmDirName = '.custom';
+  const d = await start(t, { initialRoot: root, swarmDirName });
+  d.setActiveRoot(other);
+  const task = 'worker-2.1', dir = path.join(root, swarmDirName, 'cancel'), file = path.join(dir, task);
+  const request = post({ root, task });
+  assert.deepEqual(await json(d.url, '/api/cancel', request), { ok: true, task, cancelled: true });
+  assert.ok(fs.lstatSync(file).isFile());
+  const timestamp = fs.readFileSync(file, 'utf8');
+  assert.equal(new Date(timestamp).toISOString(), timestamp);
+  assert.equal(fs.existsSync(path.join(other, swarmDirName)), false);
+  fs.unlinkSync(file);
+  fs.symlinkSync(other, file, 'junction');
+  assert.equal((await fetch(d.url + '/api/cancel', request)).status, 400);
+  fs.unlinkSync(file);
+  fs.rmdirSync(dir);
+  fs.symlinkSync(other, dir, 'junction');
+  assert.equal((await fetch(d.url + '/api/cancel', request)).status, 400);
+  assert.deepEqual(fs.readdirSync(other), []);
 });
 
 test('state serves stale storage until one deferred refresh; explicit storage supersedes queued work', async t => {
@@ -370,7 +483,7 @@ test('handoff serves the same URL in a separate process and exits on shutdown', 
 test('HTML contains incremental hooks and ships syntactically valid standalone JS', () => {
   const html = renderDashboardHtml();
   for (const text of ['<title>进程面板 · Codex Swarm</title>', 'data-task-id', '留存空间', '~/.codex/sessions',
-    'last_event_at', '重连中', 'setTimeout(refresh, 1500)', '最近心跳']) assert.ok(html.includes(text), text);
+    'last_event_at', '重连中', 'visibilitychange', '最近心跳']) assert.ok(html.includes(text), text);
   assert.doesNotMatch(html, /setInterval\s*\(\s*refresh\b|\.innerHTML\s*=|127\.0\.0\.1:47921/);
   assert.doesNotThrow(() => new Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]));
 });
@@ -379,7 +492,8 @@ test('HTML contains incremental hooks and ships syntactically valid standalone J
 function dashboardDom() {
   const html = renderDashboardHtml(), nodes = new Map(), children = [];
   const element = () => ({ dataset: {}, style: {}, textContent: '', open: false, children: [],
-    replaceChildren(...nodes) { this.children = nodes; } });
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes.flatMap(n => n.fragment ? n.children : [n]); } });
   function byId(id) {
     if (!nodes.has(id)) nodes.set(id, element());
     return nodes.get(id);
@@ -394,7 +508,9 @@ function dashboardDom() {
       } };
   } } };
   byId('list').append = el => children.push(el);
-  const document = { getElementById: byId, createElement: element };
+  const document = { getElementById: byId, createElement: element, hidden: false,
+    createDocumentFragment: () => ({ ...element(), fragment: true }),
+    addEventListener(type, fn) { this[type] = fn; } };
   return { html, document, byId, children };
 }
 
@@ -408,7 +524,8 @@ test('client poll preserves card identity, open details, reader position and sel
     document, window: { getSelection: () => ({ isCollapsed: !selected, containsNode: n => n === selected }) },
     Date: class extends Date { static now() { return now; } }, AbortSignal,
     setInterval(fn, ms) { assert.equal(ms, 1000); tick = fn; },
-    setTimeout(fn, ms) { assert.equal(ms, 1500); assert.equal(next, undefined); next = fn; },
+    clearTimeout() {},
+    setTimeout(fn, ms) { assert.equal(ms, 1000); assert.equal(next, undefined); next = fn; },
     async fetch(url) {
       if (fail) throw Error('offline');
       if (url === '/api/state') {
@@ -427,6 +544,7 @@ test('client poll preserves card identity, open details, reader position and sel
     const work = fn();
     if (!fail) { assert.equal(next, undefined); unblock(); }
     await work;
+    await new Promise(resolve => setImmediate(resolve));
   }
   const card = children[0], f = card.fields;
   assert.equal(byId('connection').dataset.state, 'online');
@@ -466,26 +584,168 @@ test('client poll preserves card identity, open details, reader position and sel
   assert.equal(f.log.textContent, lines[0]);
 });
 
-async function viewTasks(state) {
+async function viewTasks(state, search = '', respond) {
   const { html, document, byId, children } = dashboardDom();
-  let next;
-  const logRequests = [];
+  let next, interval;
+  const logRequests = [], requests = [];
+  const settle = () => new Promise(resolve => setImmediate(resolve));
   runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], {
-    document, window: { getSelection: () => null }, AbortSignal,
-    setInterval() {}, setTimeout(fn) { next = fn; },
-    async fetch(url) {
+    document, window: { getSelection: () => null }, AbortSignal, URLSearchParams, location: { search },
+    setInterval() {}, setTimeout(fn, ms) { assert.equal(next, undefined); next = fn; interval = ms; return fn; },
+    clearTimeout(fn) { if (next === fn) next = interval = undefined; },
+    async fetch(url, init) {
+      requests.push({ url, init });
       if (url.startsWith('/api/log?')) logRequests.push(url);
-      return { ok: true, json: () => url === '/api/state' ? structuredClone(state) : { lines: [] } };
+      if (respond) return respond(url, init);
+      return { ok: true, json: () => url.startsWith('/api/state') ? structuredClone(state) : { lines: [] } };
     }
   });
-  await new Promise(resolve => setImmediate(resolve));
+  await settle();
   assert.equal(byId('connection').dataset.state, 'online');
   return {
-    children, waves: byId('waves'), logRequests, poll: () => next(),
+    children, waves: byId('waves'), byId, document, logRequests, requests, interval: () => interval,
+    async poll() { const fn = next; next = interval = undefined; await fn(); await settle(); },
+    async visibility(hidden) { document.hidden = hidden; document.visibilitychange(); await settle(); },
     fields: id => children.find(card => card.dataset.taskId === id).fields,
-    metrics: () => ['count', 'live', 'done', 'other', 'tokens'].map(id => byId(id).textContent)
+    metrics: () => ['live', 'queued', 'done', 'failed', 'tokens'].map(id => byId(id).textContent)
   };
 }
+
+test('polling follows the visible wave, backs off when idle and resumes immediately on visibility', async () => {
+  const state = { tasks: { worker: { wave: 2, status: 'running' }, old: { wave: 1, status: 'completed' } } };
+  const view = await viewTasks(state);
+  assert.equal(view.interval(), 1000);
+  for (const status of ['verifying', 'queued', 'completed', 'completed', 'completed', 'running']) {
+    state.tasks.worker.status = status;
+    const previous = view.interval();
+    await view.poll();
+    assert.equal(view.interval(), status === 'completed' ? (previous === 1000 ? 2500 : 4500) : 1000);
+  }
+  view.waves.children[2].onclick();
+  await view.poll();
+  assert.equal(view.interval(), 2500, 'running task in a different wave is ignored');
+  await view.poll();
+  assert.equal(view.interval(), 4500);
+  view.waves.children[0].onclick();
+  assert.equal(view.interval(), 1000);
+  const before = view.requests.length;
+  await view.visibility(true);
+  assert.equal(view.interval(), undefined);
+  assert.equal(view.requests.length, before);
+  await view.visibility(false);
+  assert.equal(view.requests[before].url, '/api/state');
+  assert.equal(view.interval(), 1000);
+});
+
+test('watchdog notices support both state and verification flags without masking earlier failures', async () => {
+  const view = await viewTasks({ tasks: {
+    stuck: { status: 'failed', stalled: true, commit_sha: 'previous' },
+    trace: { status: 'failed', test_verification: { status: 'STALLED' } },
+    stop: { status: 'failed', cancelled: true },
+    interrupted: { status: 'failed', test_verification: { status: 'CANCELLED' } },
+    host: { status: 'completed', timed_out: true, timeout_handoff: true, test_verification: { status: 'FALLBACK_PASS' } },
+    fallback: { status: 'completed', test_verification: { timeout_handoff: true } },
+    scope: { status: 'failed', stalled: true, scope_ok: false, scope_violations: [{ file: 'out.js' }] },
+    network: { status: 'failed', cancelled: true, network_disconnected: true },
+    offline: { status: 'failed', stalled: true, test_verification: { hint: 'offline_dependency_missing' } },
+    accepted: { status: 'accepted', acceptance_reason: '已检查', cancelled: true }
+  } });
+  for (const id of ['stuck', 'trace']) {
+    assert.equal(view.fields(id).notice.textContent, '静默卡死（STALLED）· 建议新开线程重跑，勿继续 resume 原线程');
+    assert.equal(view.fields(id).status.textContent, '静默卡死');
+  }
+  for (const id of ['stop', 'interrupted']) {
+    assert.equal(view.fields(id).notice.textContent, '已手动停止（CANCELLED）· 可按需 resume 继续');
+    assert.equal(view.fields(id).status.textContent, '已停止');
+  }
+  for (const id of ['host', 'fallback']) {
+    assert.equal(view.fields(id).notice.textContent, '超时宽限后已移交宿主补测通过并提交');
+    assert.equal(view.fields(id).notice.dataset.kind, 'timeout_handoff');
+    assert.doesNotMatch(view.fields(id).stats.textContent, /超时熔断/);
+  }
+  assert.match(view.fields('scope').notice.textContent, /范围越界.*out.js/);
+  assert.match(view.fields('network').notice.textContent, /网络连接中断/);
+  assert.match(view.fields('offline').notice.textContent, /离线缺包/);
+  assert.match(view.fields('accepted').notice.textContent, /人工放行/);
+});
+
+test('live drawers are lazy, render untrusted diff as text and stop sends only one scoped POST', async () => {
+  const worker = { mode: 'write', status: 'verifying' };
+  const root = 'example project';
+  let reads = 0;
+  const view = await viewTasks(null, '?root=example%20project', url => {
+    const value = url.startsWith('/api/state') ? { tasks: { worker: { ...worker } } }
+      : url.startsWith('/api/diff') ? { diff: '+<img onerror=bad()> ' + (++reads), truncated: true } : {};
+    return { ok: true, json: () => value };
+  });
+  const f = view.fields('worker');
+  assert.equal(reads, 0);
+  f.drawer.open = true;
+  await f.drawer.ontoggle();
+  assert.equal(view.requests.at(-1).url, '/api/diff?task=worker&root=example%20project');
+  assert.equal(f.diff.children[0].textContent, '+<img onerror=bad()> 1\n');
+  assert.match(f.diff.children.at(-1).textContent, /截断/);
+  await view.poll();
+  assert.equal(reads, 2);
+  await f.cancel.onclick();
+  assert.equal(f.cancel.disabled, true);
+  assert.equal(f.cancel.textContent, '停止中…');
+  await f.cancel.onclick();
+  const posts = view.requests.filter(r => r.url === '/api/cancel');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(posts[0].init.body), { root, task: 'worker' });
+  worker.status = 'completed';
+  await view.poll();
+  assert.equal(f.cancel.hidden, true);
+  await view.poll();
+  assert.equal(reads, 3, 'one final diff after completion');
+});
+
+test('demo exposes synthetic projects, waves, live logs, colored diffs and local cancellation without fetch', async () => {
+  const view = await viewTasks(null, '?demo=1&root=ignored');
+  const { byId, children, fields, waves } = view;
+  const projects = byId('projects').children;
+  assert.equal(byId('demo').hidden, false);
+  assert.equal(byId('slots-val').textContent, '3/6');
+  assert.equal(byId('repo').textContent, 'my-api-gateway');
+  assert.equal(projects.length, 2);
+  assert.equal(projects[0].dataset.active, '1');
+  assert.deepEqual(children.map(el => el.dataset.taskId), ['auth-token-guard', 'stream-parser', 'retry-watchdog', 'security-audit']);
+  assert.deepEqual(view.metrics().slice(0, 4), ['1', '0', '3', '0']);
+  const auth = fields('auth-token-guard'), parser = fields('stream-parser');
+  assert.match(auth.stats.textContent, /gpt-5\.4.*184.000.*文件 4.*TEST_VERIFIED/);
+  assert.equal(fields('security-audit').drawer.hidden, true);
+  assert.match(fields('security-audit').stats.textContent, /REPORT_READY/);
+  assert.match(fields('retry-watchdog').stats.textContent, /FALLBACK_PASS · timeout_handoff/);
+  assert.equal(parser.bar.style.width, '68%');
+  assert.equal(parser.cancel.hidden, false);
+  auth.drawer.open = true;
+  await auth.drawer.ontoggle();
+  assert.deepEqual([...new Set(auth.diff.children.map(n => n.className))], ['file', 'hunk', 'del', 'add']);
+  assert.equal(auth.diff.children.filter(n => n.textContent.startsWith('diff --git')).length, 4);
+  parser.logs.open = true;
+  await parser.logs.ontoggle();
+  const first = parser.log.textContent;
+  assert.match(first, /cmd.*JSONL/);
+  await view.poll();
+  assert.notEqual(parser.log.textContent, first);
+  waves.children[2].onclick();
+  assert.equal(children.length, 2);
+  assert.ok(children.every(c => c.dataset.status === 'completed'));
+  waves.children[0].onclick();
+  assert.equal(fields('auth-token-guard').drawer.open, true);
+  await parser.cancel.onclick();
+  assert.match(parser.notice.textContent, /CANCELLED/);
+  assert.equal(parser.cancel.hidden, true);
+  projects[1].onclick();
+  assert.equal(byId('repo').textContent, 'cli-toolkit');
+  assert.equal(projects[1].dataset.active, '1');
+  assert.ok(fields('parse-flags'));
+  projects[0].onclick();
+  assert.match(fields('stream-parser').notice.textContent, /CANCELLED/);
+  assert.deepEqual(view.requests, []);
+});
 
 test('accepted counts as done, shows its reason and places the optional model beside effort', async () => {
   const tasks = {
@@ -494,7 +754,7 @@ test('accepted counts as done, shows its reason and places the optional model be
   };
   const view = await viewTasks({ tasks });
   assert.equal(view.waves.hidden, true);
-  assert.deepEqual(view.metrics(), ['2', '0', '2', '0', '0']);
+  assert.deepEqual(view.metrics(), ['0', '0', '2', '0', '0']);
   const f = view.fields('manual');
   assert.equal(f.status.textContent, '人工放行');
   assert.equal(f.notice.hidden, false);
@@ -556,19 +816,19 @@ test('wave filters scope all five metrics and preserve open cards across clicks 
   const [current, all, past] = waves.children;
   assert.equal(current.ariaPressed, 'true');
   assert.deepEqual(ids(), ['merge', 'newest']);
-  assert.deepEqual(view.metrics(), ['2', '1', '1', '0', '22']);
+  assert.deepEqual(view.metrics(), ['1', '0', '1', '0', '22']);
   const newest = view.fields('newest');
   newest.logs.open = true;
   all.onclick();
   assert.equal(all.ariaPressed, 'true');
   assert.deepEqual(ids(), ['audit', 'legacy', 'merge', 'newest']);
-  assert.deepEqual(view.metrics(), ['4', '1', '2', '1', '87']);
+  assert.deepEqual(view.metrics(), ['1', '0', '2', '1', '87']);
   assert.equal(view.fields('newest'), newest);
   assert.match(view.fields('audit').detail.textContent, /reports\/audit\.md/);
   past.onclick();
   await view.poll();
   assert.deepEqual(ids(), ['audit', 'legacy']);
-  assert.deepEqual(view.metrics(), ['2', '0', '1', '1', '65']);
+  assert.deepEqual(view.metrics(), ['0', '0', '1', '1', '65']);
   assert.deepEqual(view.logRequests, []);
   current.onclick();
   assert.equal(view.fields('newest'), newest);
@@ -576,7 +836,7 @@ test('wave filters scope all five metrics and preserve open cards across clicks 
   state.tasks.next = { wave: 11, status: 'queued' };
   await view.poll();
   assert.deepEqual(ids(), ['merge', 'next']);
-  assert.deepEqual(view.metrics(), ['2', '0', '1', '1', '7']);
+  assert.deepEqual(view.metrics(), ['0', '1', '1', '0', '7']);
   waves.children.find(button => button.textContent === 'Wave 10 (1)').onclick();
   assert.deepEqual(ids(), ['newest']);
   delete state.tasks.next;

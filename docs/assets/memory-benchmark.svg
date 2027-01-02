@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" role="img" aria-label="agy-codex-swarm Lean Runtime Real Windows Benchmark">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0e14"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="barLean" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="barBase" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="360" rx="16" fill="url(#bg)" stroke="#1f2937" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="46" fill="#f3f4f6" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="700">Real Windows Benchmark: Default Lean Runtime vs Baseline</text>
+  <text x="36" y="70" fill="#9ca3af" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13">Single Codex CLI worker process tree on Windows 11 (16 logical cores, 32 GB RAM) · Shell, file read/write &amp; tests 100% intact</text>
+
+  <!-- Legend -->
+  <rect x="706" y="31" width="12" height="12" rx="3" fill="url(#barBase)"/>
+  <text x="724" y="42" fill="#d1d5db" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Baseline (v1.0)</text>
+  <rect x="826" y="31" width="12" height="12" rx="3" fill="url(#barLean)"/>
+  <text x="844" y="42" fill="#d1d5db" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">Lean (v1.1+)</text>
+
+  <!-- Row 1: Peak Working Set -->
+  <text x="36" y="122" fill="#e5e7eb" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600">Peak Working Set (RAM)</text>
+  <rect x="260" y="106" width="520" height="14" rx="7" fill="#1f2937"/>
+  <rect x="260" y="106" width="520" height="14" rx="7" fill="url(#barBase)"/>
+  <text x="792" y="118" fill="#fca5a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">578.7 MB</text>
+  <rect x="260" y="126" width="520" height="14" rx="7" fill="#1f2937"/>
+  <rect x="260" y="126" width="147" height="14" rx="7" fill="url(#barLean)"/>
+  <text x="419" y="138" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">163.6 MB  (-71.7%)</text>
+
+  <!-- Row 2: Peak Private Commit -->
+  <text x="36" y="186" fill="#e5e7eb" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600">Peak Private Memory</text>
+  <rect x="260" y="170" width="520" height="14" rx="7" fill="#1f2937"/>
+  <rect x="260" y="170" width="436" height="14" rx="7" fill="url(#barBase)"/>
+  <text x="708" y="182" fill="#fca5a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">485.0 MB</text>
+  <rect x="260" y="190" width="520" height="14" rx="7" fill="#1f2937"/>
+  <rect x="260" y="190" width="65" height="14" rx="7" fill="url(#barLean)"/>
+  <text x="337" y="202" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">72.8 MB  (-85.0%)</text>
+
+  <!-- Row 3: Dashboard Startup -->
+  <text x="36" y="250" fill="#e5e7eb" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="600">Dashboard Cold Start</text>
+  <rect x="260" y="234" width="520" height="14" rx="7" fill="#1f2937"/>
+  <rect x="260" y="234" width="384" height="14" rx="7" fill="url(#barBase)"/>
+  <text x="656" y="246" fill="#fca5a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">427 ms</text>
+  <rect x="260" y="254" width="520" height="14" rx="7" fill="#1f2937"/>
+  <rect x="260" y="254" width="235" height="14" rx="7" fill="url(#barLean)"/>
+  <text x="507" y="266" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">261 ms  (-38.9%)</text>
+
+  <!-- Footer KPIs -->
+  <line x1="36" y1="292" x2="924" y2="292" stroke="#1f2937" stroke-width="1"/>
+  <text x="36" y="324" fill="#9ca3af" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13">6× Concurrent Workers Est.:</text>
+  <text x="218" y="324" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">~3.47 GB → ~0.98 GB WS</text>
+  <text x="456" y="324" fill="#9ca3af" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13">Idle Helper Processes (6×):</text>
+  <text x="634" y="324" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">24 → 0 eliminated</text>
+  <text x="802" y="324" fill="#60a5fa" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">code_mode_host: ON</text>
+</svg>

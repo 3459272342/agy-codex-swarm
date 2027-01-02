@@ -52,7 +52,6 @@ node "<SKILL_DIR>/scripts/swarm.mjs" config --check
   "model": "gpt-5.4",
   "network_access": false,
   "add_dirs": [],
-  "timeout_sec": 1200,
   "tasks": [
     {
       "id": "auth-api",
@@ -86,7 +85,9 @@ node "<SKILL_DIR>/scripts/swarm.mjs" config --check
 - `network_fail_sec`（可选，默认 `60`，`0` 关闭，环境变量 `SWARM_NETWORK_FAIL_SEC`）：连续 5 次以上网络重连错误且持续达到阈值时早停熔断（标为 `NETWORK_DISCONNECTED` 并附 `resume_hint`）。
 - `verify_mode`: `"trace_or_fallback"`（默认，验 JSONL 痕迹，测试后再执行非只读命令或未测过才补跑）或 `"always_host"`（总是由宿主补跑全部校验命令）。
 - **Windows 浏览器测试**：Codex 沙箱拒绝创建 Mojo 命名管道，启动 Chromium/Electron（包括通过 Playwright/Puppeteer 启动）可能触发 `0x80000003` 和阻塞弹窗。Swarm 自动提示子代理不要启动浏览器，仅在 Codex 子进程中覆盖下载和浏览器路径变量；`SWARM_ALLOW_SANDBOX_BROWSER=1` 只关闭环境变量保护。写任务使用 `"verify_mode": "always_host", "test_cmds": ["npx playwright test"]`，由宿主运行浏览器测试。
-- `timeout_sec`: 单任务超时熔断秒数（未显式设置时按推理档位缩放：`high`/`xhigh`/`ultra`/`max` 默认 `1800`，`low`/`medium` 默认 `1200`）。超时或断网时若存在 `thread_id`，返回 `resumable: true` 与 `resume_hint`。
+- `timeout_sec` 与 `strict_timeout`: 单任务超时熔断秒数（未显式设置时按推理档位缩放：`high`/`xhigh`/`ultra`/`max` 默认 `1800`，`low`/`medium` 默认 `1200`）；顶层 `timeout_sec` 默认作为下限保护，不会把 `high` 及以上任务压低于档位默认值，除非显式设 `strict_timeout: true` 或在单任务上显式指定 `timeout_sec`。只读任务内置软预算收尾提醒，超时时自动抢救最后输出至 `partial_summary`。超时或断网时若存在 `thread_id`，返回 `resumable: true` 与 `resume_hint`。
+- `idle_timeout_sec`（可选，默认 `420`，`0` 关闭，环境变量 `SWARM_IDLE_TIMEOUT_SEC`）：无新 JSONL 事件且无活跃编译/测试命令持续达阈值时提前熔断，标为 `STALLED`（`resumable: false`），并提示改用新任务重跑而非继续 `resume` 假死线程。
+- `timeout_grace_sec`（可选，默认 `180`，`0` 关闭，环境变量 `SWARM_TIMEOUT_GRACE_SEC`）：墙钟到期时若正在执行活跃编译/测试命令，自动给予宽限期；宽限到期若仍 `scope_ok === true` 且存在脏改动，自动移交宿主 `test_cmds` 补测，通过即提交快照（`timeout_handoff: true`）不丢改动。
 
 ---
 
@@ -97,7 +98,7 @@ node "<SKILL_DIR>/scripts/swarm.mjs" config --check
    node "<SKILL_DIR>/scripts/swarm.mjs" ui
    ```
 2. **立即**用一行播报本波次派发的 Codex 子代理数（含编码与只读审计）。每次向用户展示面板时，必须且只能使用 Markdown 链接 `[进程面板](<ui 返回的 dashboard_url>)`（例如 [进程面板](http://127.0.0.1:47921)，实际务必填入 `ui` 返回的带 `?root=...` 精确地址，防止多窗口串面板），让用户只看到可点击的「进程面板」四字；严禁展示裸 URL。
-   `run` / `resume` / `integrate` 已内置防掉线托管与多项目切换：面板未启动时由当前进程兜底，外部面板中途断连时自动接管，多窗口并行时按 `?root=` 互不串台且可在顶部 Tab 自由切换。
+   `run` / `resume` / `integrate` 已内置防掉线托管与多项目切换：面板未启动时由当前进程兜底，外部面板中途断连时自动接管，多窗口并行时按 `?root=` 互不串台且可在顶部 Tab 自由切换。面板支持实时彩色统一 Diff 查看（`查看 Diff`）、运行中一键停止任务（`停止`）、自适应轮询与切后台暂停，以及零配置演示预览（`/?demo=1`）。
 3. 启动并发调度（如是新一轮重跑可加 `--fresh` 自动清理同名旧分支/旧 worktree；Antigravity 下可后台运行等待完成通知，无需轮询）：
    ```bash
    node "<SKILL_DIR>/scripts/swarm.mjs" run --manifest .codex-swarm/manifest.json --fresh

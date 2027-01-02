@@ -10,7 +10,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   buildLeanRuntimeArgs, makeLiveUpdater, readCodexUserConfig, resolveRipgrepDir, resolveRuntimePolicy,
-  sandboxBrowserGuardEnv, sanitizeCustomEnv, taskEnvironment, windowsSandboxRuntimeNote
+  sandboxBrowserGuardEnv, sanitizeCustomEnv, taskEnvironment, windowsSandboxRuntimeNote,
+  resolveTaskTimeoutSec, isActiveBuildOrTestCommand
 } from './swarm.mjs';
 import { runServeCommand } from './dashboard.mjs';
 import { loadRecordedSessionIds, recordSessionIds } from './storage.mjs';
@@ -174,7 +175,7 @@ function gitFixture(t) {
     'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'OMB_SWARM_GOCACHE', 'CODEX_HOME',
     'SWARM_RUNTIME_PROFILE', 'SWARM_KEEP_HOOKS', 'SWARM_MEM_RESERVE_GB', 'SWARM_MAX_TEST_CONCURRENCY',
     'SWARM_CPU_BUDGET', 'GOMAXPROCS', 'CARGO_BUILD_JOBS', 'RAYON_NUM_THREADS', 'CMAKE_BUILD_PARALLEL_LEVEL',
-    'SWARM_NETWORK_FAIL_SEC', 'SWARM_RG_BIN', 'SWARM_RG_DIR'
+    'SWARM_NETWORK_FAIL_SEC', 'SWARM_IDLE_TIMEOUT_SEC', 'SWARM_TIMEOUT_GRACE_SEC', 'SWARM_RG_BIN', 'SWARM_RG_DIR'
   ]) delete env[key];
   const git = (...args) => run(t, args, root, env, 'git').trim();
   git('init', '-q', '-b', 'main');
@@ -413,6 +414,9 @@ function workerFixture(t) {
         const { CGO_ENABLED, SWARM_TEST_LABEL, SWARM_TEST_BOOL } = options.env;
         const custom = { CGO_ENABLED, SWARM_TEST_LABEL, SWARM_TEST_BOOL };
         fs.writeFileSync(path.join(options.env.GOTMPDIR, 'exec.json'), JSON.stringify({ args, cache, prompt, browser, cpu, tmp, custom }));
+        if (options.env.SWARM_FIXTURE_WRITE) {
+          fs.writeFileSync(path.join(options.cwd, 'change.txt'), options.env.SWARM_FIXTURE_WRITE);
+        }
         if (!options.env.SWARM_FIXTURE_NO_REPLY) {
           fs.writeFileSync(args[args.indexOf('-o') + 1], options.env.SWARM_FIXTURE_REPLY ?? 'done');
         }
@@ -468,10 +472,35 @@ function workerFixture(t) {
   fs.writeFileSync(path.join(root, 'spec.md'), 'fixture');
   const invoke = (...args) => JSON.parse(run(t, ['--import', pathToFileURL(preload).href, cli, ...args], root, env));
   const capture = id => JSON.parse(fs.readFileSync(path.join(fixture.swarm, 'tmp', id, 'exec.json'), 'utf8'));
-  return { ...fixture, invoke, capture };
+  return { ...fixture, invoke, capture, preload };
 }
 
-test('run scales default timeouts by effort and preserves manifest and task overrides', t => {
+test('task deadlines take priority; only strict manifests can shorten effort defaults', () => {
+  for (const effort of ['high', 'xhigh', 'ultra', 'max']) {
+    const opts = { effort, manifestTimeoutSec: 1200 };
+    assert.equal(resolveTaskTimeoutSec({ effort }), 1800);
+    assert.equal(resolveTaskTimeoutSec(opts), 1800);
+    assert.equal(resolveTaskTimeoutSec({ ...opts, strictTimeout: true }), 1200);
+    assert.equal(resolveTaskTimeoutSec({ ...opts, taskTimeoutSec: '0.5', strictTimeout: true }), 0.5);
+    assert.equal(resolveTaskTimeoutSec({ ...opts, taskTimeoutSec: 0, manifestTimeoutSec: 1900 }), 1900);
+  }
+  assert.equal(resolveTaskTimeoutSec({ effort: 'low', manifestTimeoutSec: Infinity }), 1200);
+  assert.equal(resolveTaskTimeoutSec({ effort: 'medium', taskTimeoutSec: -1 }), 1200);
+});
+
+test('active builds and tests match runners inside shells, not mentions in readonly arguments', () => {
+  for (const cmd of [
+    'go test ./...', 'go -C backend build ./...', 'cargo build', 'tsc --noEmit', 'vite build',
+    'powershell.exe -NoProfile -Command "npm run build"', "bash -lc 'pnpm run build'",
+    'yarn run build', 'npx webpack', 'esbuild index.ts', 'cmake --build out', 'dotnet build', 'mvn package', './gradlew assemble'
+  ]) assert.equal(isActiveBuildOrTestCommand(cmd), true, cmd);
+  assert.equal(isActiveBuildOrTestCommand('audit-suite run', '^audit-suite run'), true);
+  for (const cmd of ['', 'rg "go build"', 'Get-Content test.log', 'git status', 'echo npm run build', 'npm install', 'node app.js', 'tsc --version']) {
+    assert.equal(isActiveBuildOrTestCommand(cmd), false, cmd);
+  }
+});
+
+test('run scales default timeouts by effort and respects strict manifest and task overrides', t => {
   const { root, invoke, load } = workerFixture(t);
   const manifest = path.join(root, 'manifest.json');
   const efforts = ['low', 'medium', 'high', 'xhigh', 'ultra', 'max'];
@@ -481,12 +510,15 @@ test('run scales default timeouts by effort and preserves manifest and task over
   const records = load().tasks;
   assert.deepEqual(efforts.map(id => records[id].timeout_sec), [1200, 1200, 1800, 1800, 1800, 1800]);
   assert.equal(records.high.network_fail_sec, 60);
+  assert.equal(records.high.idle_timeout_sec, 420);
+  assert.equal(records.high.timeout_grace_sec, 180);
   fs.writeFileSync(manifest, JSON.stringify({
-    timeout_sec: 777, tasks: [tasks[2], { ...tasks[1], timeout_sec: 42 }, { ...tasks[5], timeout_sec: 0 }]
+    timeout_sec: 777, strict_timeout: true,
+    tasks: [tasks[2], { ...tasks[1], timeout_sec: 42 }, { ...tasks[5], strict_timeout: false, timeout_sec: 0 }]
   }));
   invoke('run', '--manifest', manifest);
   const updated = load().tasks;
-  assert.deepEqual([updated.high.timeout_sec, updated.medium.timeout_sec, updated.max.timeout_sec], [777, 42, 0]);
+  assert.deepEqual([updated.high.timeout_sec, updated.medium.timeout_sec, updated.max.timeout_sec], [777, 42, 1800]);
 });
 
 test('run and resume share persisted custom env with host fallback, keeping browser guards child-only', t => {
@@ -584,13 +616,22 @@ test('progress resets the retry count and clock; short bursts and disabled break
 });
 
 test('timed out runs and resumes include a usable resume hint for the captured thread', t => {
-  const { root, invoke, env } = workerFixture(t);
+  const { root, invoke, env, capture, load } = workerFixture(t);
   const tasks = [{ id: 'slow', mode: 'readonly', spec: 'spec.md', timeout_sec: 0.08 }];
   fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ tasks }));
-  env.SWARM_FIXTURE_EVENTS = JSON.stringify([30000]);
+  env.SWARM_FIXTURE_NO_REPLY = '1';
+  const message = text => ({ type: 'item.completed', item: { type: 'agent_message', text } });
+  const partial = 'Latest finding: ' + '界'.repeat(4000);
+  env.SWARM_FIXTURE_EVENTS = JSON.stringify([message('earlier'), message(partial), message('   '), 1000]);
   const run = invoke('run', '--manifest', 'manifest.json').results[0];
+  assert.match(capture('slow').prompt, /wall-clock budget: ~1 min.*~80%/);
   const resume = invoke('resume', '--task', 'slow', '--prompt-file', 'spec.md');
+  assert.match(capture('slow').prompt, /wall-clock budget: ~1 min.*~80%/);
+  assert.equal(load().tasks.slow.partial_summary, partial.slice(0, 4000));
   for (const result of [run, resume]) {
+    assert.equal(result.partial_summary, partial.slice(0, 4000));
+    assert.equal(result.test_verification.partial_summary, result.partial_summary);
+    assert.equal(result.status, 'failed');
     assert.equal(result.thread_id, 'worker-fixture');
     assert.equal(result.codex_exit, 124);
     assert.equal(result.timed_out, true);
@@ -598,6 +639,183 @@ test('timed out runs and resumes include a usable resume hint for the captured t
     assert.equal(result.test_verification.status, 'TIMEOUT');
     assert.equal(result.resumable, true);
     assert.match(result.resume_hint, /resume --task slow --prompt-file/);
+  }
+});
+
+const startCommand = (id, command) => ({ type: 'item.started', item: { type: 'command_execution', id, command } });
+const endCommand = id => ({ type: 'item.completed', item: { type: 'command_execution', id, exit_code: 0 } });
+
+test('silence stalls a write worker and an audit resume; stalled threads cannot be resumed', t => {
+  const { root, env, invoke, load } = workerFixture(t);
+  const tasks = [
+    { id: 'writer', spec: 'spec.md', test_cmd: 'node --version', env: { SWARM_FIXTURE_WRITE: 'partial' } },
+    { id: 'audit', spec: 'spec.md', mode: 'readonly', idle_timeout_sec: 0 }
+  ];
+  fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ idle_timeout_sec: 0.1, tasks }));
+  env.SWARM_IDLE_TIMEOUT_SEC = 'invalid';
+  env.SWARM_FIXTURE_EVENTS = JSON.stringify([startCommand('a', 'go test ./...'), startCommand('b', 'rg test'), endCommand('a'), 300]);
+  const [writer, audit] = invoke('run', '--manifest', 'manifest.json').results;
+  assert.equal(writer.commit_sha, null);
+  assert.equal(audit.test_verification.status, 'REPORT_READY');
+  env.SWARM_IDLE_TIMEOUT_SEC = '0.1';
+  env.SWARM_FIXTURE_NO_REPLY = '1';
+  env.SWARM_FIXTURE_EVENTS = JSON.stringify([
+    { type: 'exec_command_begin', command: 'cargo build' }, { type: 'exec_command_end', exit_code: 0 },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'partial audit' } }, 500
+  ]);
+  const resumed = invoke('resume', '--task', 'audit', '--prompt-file', 'spec.md');
+  assert.equal(resumed.partial_summary, 'partial audit');
+  for (const result of [writer, resumed]) {
+    const rec = load().tasks[result.id];
+    assert.equal(rec.status, 'failed');
+    assert.equal(rec.idle_timeout_sec, 0.1);
+    assert.equal(rec.stalled, true);
+    assert.equal(rec.resumable, false);
+    assert.equal(rec.stall_hint, result.stall_hint);
+    assert.equal(rec.stall_reason, 'idle_no_events');
+    assert.equal(result.codex_exit, 126);
+    assert.equal(result.test_verification.status, 'STALLED');
+    assert.equal(result.resumable, false);
+    assert.equal(result.stall_hint, '检测到会话静默卡死（STALLED），建议新开线程重跑，不要继续 resume 原线程');
+    assert.equal(result.resume_hint, undefined);
+  }
+  assert.equal(invoke('resume', '--task', 'writer', '--prompt-file', 'spec.md', '--force').error, 'STALLED');
+  assert.equal(load().tasks.writer.rework_rounds, 0);
+});
+
+test('active builds survive idle checks and can finish inside a single grace period', t => {
+  const { root, env, invoke, load } = workerFixture(t);
+  const task = { id: 'build', spec: 'spec.md', mode: 'readonly', timeout_sec: 0.2 };
+  fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ idle_timeout_sec: 0.08, timeout_grace_sec: 0.5, tasks: [task] }));
+  env.SWARM_FIXTURE_EVENTS = JSON.stringify([
+    startCommand('build', 'npm run build'), startCommand('read', 'git status'), endCommand('read'), 350, endCommand('build')
+  ]);
+  const result = invoke('run', '--manifest', 'manifest.json').results[0];
+  assert.equal(result.test_verification.status, 'REPORT_READY');
+  assert.equal(result.timed_out, false);
+  assert.equal(result.stalled, false);
+  assert.equal(load().tasks.build.timeout_grace_sec, 0.5);
+  env.SWARM_TIMEOUT_GRACE_SEC = '0';
+  const resumed = invoke('resume', '--task', 'build', '--prompt-file', 'spec.md');
+  assert.equal(resumed.codex_exit, 124);
+  assert.equal(resumed.active_command_at_timeout, 'npm run build');
+});
+
+test('expired build grace uses a host slot and snapshots only a passing in-scope handoff', t => {
+  const { root, env, invoke, load, git } = workerFixture(t);
+  const check = [
+    "const fs=require('node:fs'),p=require('node:path'),a=require('node:assert/strict')",
+    "const dir=p.join(require('node:os').homedir(),'.gemini','config','codex-swarm-test-slots')",
+    "a.equal(JSON.parse(fs.readFileSync(p.join(dir,'slot-0.lock'))).task_id,'build')",
+    "a.equal(fs.readFileSync('change.txt','utf8'),'ready')"
+  ].join(';');
+  const task = {
+    id: 'build', spec: 'spec.md', timeout_sec: 0.15, timeout_grace_sec: 0.1,
+    allowed_paths: ['change.txt'], test_cmds: [`node -e "${check}"`]
+  };
+  fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ tasks: [task] }));
+  env.SWARM_MAX_TEST_CONCURRENCY = '1';
+  env.SWARM_FIXTURE_WRITE = 'incomplete';
+  env.SWARM_FIXTURE_EVENTS = JSON.stringify([{ type: 'exec_command_begin', command: ['go', 'test', './...'] }, 1000]);
+  const failed = invoke('run', '--manifest', 'manifest.json').results[0];
+  assert.equal(failed.test_verification.status, 'FALLBACK_FAIL');
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.commit_sha, null);
+  assert.equal(failed.timeout_handoff, false);
+  assert.equal(failed.resumable, true);
+  assert.match(failed.resume_hint, /resume --task build/);
+  assert.equal(git('rev-parse', 'swarm/build'), git('rev-parse', 'main'));
+
+  env.SWARM_FIXTURE_WRITE = 'ready';
+  const result = invoke('resume', '--task', 'build', '--prompt-file', 'spec.md');
+  assert.equal(result.codex_exit, 124);
+  assert.equal(result.test_verification.status, 'FALLBACK_PASS', result.test_verification.tail);
+  assert.equal(result.test_verification.timeout_handoff, true);
+  assert.equal(result.test_verification.active_command_at_timeout, 'go test ./...');
+  assert.equal(result.resume_hint, undefined);
+  for (const record of [result, load().tasks.build]) {
+    assert.equal(record.status, 'completed');
+    assert.equal(record.timeout_handoff, true);
+    assert.equal(record.resumable, false);
+    assert.equal(record.active_command_at_timeout, 'go test ./...');
+    assert.equal(record.commit_sha, git('rev-parse', '--short', 'swarm/build'));
+  }
+  assert.equal(git('show', 'swarm/build:change.txt'), 'ready');
+
+  // A previous snapshot differs from main, but this attempt changed nothing.
+  delete env.SWARM_FIXTURE_WRITE;
+  const unchanged = invoke('resume', '--task', 'build', '--prompt-file', 'spec.md');
+  assert.equal(unchanged.status, 'failed');
+  assert.equal(unchanged.test_verification.status, 'TIMEOUT');
+  assert.equal(unchanged.timeout_handoff, false);
+  assert.equal(unchanged.commit_sha, result.commit_sha);
+});
+
+test('a completed command, empty diff or scope violation cannot trigger a timeout handoff', t => {
+  const { root, env, invoke } = workerFixture(t);
+  const task = { spec: 'spec.md', timeout_sec: 0.12, timeout_grace_sec: 0.15, test_cmd: 'node --version' };
+  const tasks = [
+    { ...task, id: 'empty' },
+    { ...task, id: 'outside', allowed_paths: ['spec.md'], env: { SWARM_FIXTURE_WRITE: 'outside' } },
+    { ...task, id: 'finished', env: { SWARM_FIXTURE_WRITE: 'partial',
+      SWARM_FIXTURE_EVENTS: JSON.stringify([startCommand('b', 'tsc'), 190, endCommand('b'), 500]) } }
+  ];
+  fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ tasks }));
+  env.SWARM_FIXTURE_EVENTS = JSON.stringify([startCommand('b', 'tsc'), 700]);
+  const { results } = invoke('run', '--manifest', 'manifest.json');
+  for (const result of results) {
+    assert.equal(result.test_verification.status, 'TIMEOUT');
+    assert.equal(result.active_command_at_timeout, result.id === 'finished' ? undefined : 'tsc');
+    assert.equal(result.commit_sha, null);
+    assert.equal(result.resumable, true);
+  }
+  assert.equal(results[1].scope_ok, false);
+});
+
+test('dashboard cancellation stops run and resume, clearing stale requests and verification', async t => {
+  const { root, swarm, env, preload, load } = workerFixture(t);
+  const dashboard = await runServeCommand({ initialRoot: root, port: 0, persistProjects: false, loadState: load });
+  t.after(() => dashboard.close());
+  const url = 'http://127.0.0.1:' + dashboard.server.address().port;
+  const file = path.join(swarm, 'cancel', 'stop');
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, 'stale');
+  const task = { id: 'stop', spec: 'spec.md', test_cmd: 'node --version' };
+  fs.writeFileSync(path.join(root, 'manifest.json'), JSON.stringify({ tasks: [task] }));
+  env.SWARM_FIXTURE_WRITE = 'partial';
+  env.SWARM_FIXTURE_EVENTS = JSON.stringify([startCommand('a', 'go test ./...'), 5000]);
+  for (const args of [['run', '--manifest', 'manifest.json'], ['resume', '--task', 'stop', '--prompt-file', 'spec.md']]) {
+    const ready = path.join(swarm, 'tmp', 'stop', 'exec.json');
+    fs.rmSync(ready, { force: true });
+    const output = path.join(swarm, args[0] + '.json');
+    const fd = fs.openSync(output, 'wx');
+    try {
+      const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, cli, ...args],
+        { cwd: root, env, stdio: ['ignore', fd, 'inherit'], windowsHide: true, timeout: 15000 });
+      const closed = once(child, 'close');
+      while (!fs.existsSync(ready) && child.exitCode == null && child.signalCode == null) await delay(20);
+      const stale = fs.existsSync(file);
+      const live = (await (await fetch(url + '/api/state')).json()).tasks.stop;
+      const response = await fetch(url + '/api/cancel', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ root, task: 'stop' }) });
+      assert.equal((await closed)[0], 0);
+      assert.deepEqual(await response.json(), { ok: true, task: 'stop', cancelled: true });
+      assert.equal(stale, false);
+      assert.equal(live.status, 'running');
+      assert.equal(live.cancelled, false);
+      assert.ok(!live.test_verification);
+    } finally { fs.closeSync(fd); }
+    const reply = JSON.parse(fs.readFileSync(output, 'utf8'));
+    const result = reply.results?.[0] ?? reply;
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(result.codex_exit, 130);
+    assert.equal(result.cancelled, true);
+    assert.equal(result.test_verification.status, 'CANCELLED');
+    assert.equal(result.resumable, true);
+    assert.equal(result.commit_sha, null);
+    assert.equal(load().tasks.stop.status, 'failed');
+    assert.equal(load().tasks.stop.cancelled, true);
+    assert.equal(load().tasks.stop.resumable, true);
   }
 });
 
